@@ -28,17 +28,13 @@
 //! `docs/gc.als`):
 //!
 //! * **Version protection**: packs referenced by *any surviving manifest
-//!   version* are never deleted. A drain's commit merges its drain-start
-//!   snapshot back in, which can resurrect references GC just dropped —
-//!   but the snapshot is one of the surviving versions, so everything it
-//!   can resurrect stays protected until cleanup ages the version out.
-//!   Garbage therefore survives one extra run.
-//! * **Recency**: packs whose newest REST entry was created *or accessed*
-//!   within min_age are never deleted — a drain may have just uploaded
-//!   the pack, or CAS-deduped onto it (which touches it; see
-//!   [`crate::pipeline::upload_pack`]). Recency is re-checked with a fresh
-//!   listing right before the REST deletes, so a re-upload landing after
-//!   the commit wins over the stale delete set.
+//!   version* are never deleted. A drain commit can only resurrect
+//!   references from one of those versions, so garbage survives one extra
+//!   run instead of being deleted out from under a concurrent drain.
+//! * **Recency**: packs created *or accessed* within min_age are never
+//!   deleted, because a drain may have just uploaded or CAS-touched them
+//!   without having committed yet. Recency is re-checked with a fresh
+//!   listing right before the REST deletes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitCode;
@@ -53,7 +49,7 @@ use crate::gha::savemutable::{MutableEntry, SaveMutable};
 use crate::gha::twirp::{DownloadUrl, TwirpClient};
 use crate::gha::{Error as GhaError, blob};
 use crate::manifest::{
-    ChunkHash, ChunkLocation, FileSystemObject, Hash32, Manifest, PackHash, PackInfo, PathHash,
+    Blake3Pack, ChunkHash, ChunkLocation, FileSystemObject, Manifest, PackHash, PackInfo, PathHash,
 };
 use crate::pipeline::{MANIFEST_PREFIX, now_unix, upload_pack};
 
@@ -135,7 +131,7 @@ fn parse_manifest_index(prefix: &str, key: &str) -> Option<u64> {
     (suffix == index.to_string()).then_some(index)
 }
 
-/// Parse a `pack-<sha256 hex>` cache key back into the pack hash.
+/// Parse a `pack-<blake3 hex>` cache key back into the pack hash.
 fn parse_pack_key(key: &str) -> Option<PackHash> {
     let hex = key.strip_prefix("pack-")?;
     if hex.len() != 64 {
@@ -151,7 +147,7 @@ fn parse_pack_key(key: &str) -> Option<PackHash> {
     for (i, byte) in bytes.iter_mut().enumerate() {
         *byte = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
     }
-    Some(Hash32(bytes))
+    Some(Blake3Pack(bytes))
 }
 
 /// What the GitHub REST API reports about one `pack-*` cache entry.
@@ -235,7 +231,7 @@ pub struct GcPlan {
     /// Manifest packs that become garbage once the commit lands
     /// (fully dead packs + repack sources).
     pub delete_packs: Vec<PackHash>,
-    /// Cache keys of hestia packs (`pack-<sha256>`) present in GitHub but
+    /// Cache keys of hestia packs (`pack-<blake3>`) present in GitHub but
     /// referenced by no manifest, old enough to be sure no in-flight push
     /// still wants them. Keys that merely share the `pack-` prefix belong
     /// to other workflows and are never touched.
@@ -493,15 +489,11 @@ pub fn plan(
         });
     }
 
-    // CAS no-op trap: a job whose copies reproduce a single fully-live source
-    // pack byte-identically (frames are copied verbatim, in offset order)
-    // would produce the same content-addressed key → already_exists → the
-    // upload is skipped and the LRU clock is NOT reset. Since repack sources
-    // are also excluded from touching, such a pack would idle into GitHub's
-    // 7-day eviction while still referenced. Drop the job and let the pack
-    // be touched instead. This covers both the trivial single-source case
-    // and the tier-split case where consolidation isolates one pack's chunks
-    // into their own job.
+    // CAS no-op trap: a job that would reproduce a single fully-live source
+    // pack byte-identically hits already_exists on upload, which skips the
+    // LRU reset while the source is also excluded from touching. The pack
+    // would idle into GitHub's 7-day eviction while still referenced. Drop
+    // the job and let the pack be touched instead.
     plan.repack_jobs.retain(|job| {
         let sources: BTreeSet<PackHash> = job.copies.iter().map(|copy| copy.from.pack).collect();
         if sources.len() == 1 {
@@ -828,12 +820,11 @@ impl GcContext {
             .collect())
     }
 
-    /// Union of the pack tables of every surviving manifest version —
-    /// exactly the references a concurrent drain commit can resurrect (its
-    /// snapshot is one of these versions), so nothing in this set may be
-    /// deleted. A version that vanished since the listing protects
-    /// nothing; one that fails to decode aborts the run (deleting with
-    /// unknown references is unsafe).
+    /// Union of the pack tables of every surviving manifest version. This
+    /// is exactly what a concurrent drain commit can resurrect, so nothing
+    /// in this set may be deleted. A vanished version protects nothing. A
+    /// version that fails to decode aborts the run, since deleting with
+    /// unknown references is unsafe.
     pub async fn protected_packs(&self) -> Result<BTreeSet<PackHash>, Error> {
         let prefix = format!("{}#", self.manifest_prefix);
         let entries = self.rest.list_caches(&prefix).await?;
@@ -1315,7 +1306,7 @@ pub async fn run(args: &GcArgs) -> ExitCode {
 mod tests {
     use super::*;
     use crate::manifest::{
-        ChunkList, Directory, FileTree, PathEntry, Regular, Root, StorePath, StorePathHash,
+        ChunkList, Directory, FileTree, Hash32, PathEntry, Regular, Root, StorePath, StorePathHash,
     };
 
     /// Reference clock for all tests (an arbitrary fixed point in time).
@@ -1334,7 +1325,7 @@ mod tests {
     }
 
     fn pack_hash(seed: u8) -> PackHash {
-        Hash32::digest([b'p', seed])
+        PackHash::digest([b'p', seed])
     }
 
     /// Build a single-file tree referencing the given chunks.
@@ -1346,6 +1337,7 @@ mod tests {
                     executable: false,
                     contents: ChunkList {
                         chunks: chunks.iter().map(|seed| chunk_hash(*seed)).collect(),
+                        ..Default::default()
                     },
                 }))),
             )]),
@@ -1468,7 +1460,7 @@ mod tests {
 
     #[test]
     fn pack_key_round_trips() {
-        let hash = Hash32::digest(b"some pack");
+        let hash = PackHash::digest(b"some pack");
         assert_eq!(parse_pack_key(&pack_cache_key(&hash)), Some(hash));
         assert_eq!(parse_pack_key("pack-nothex"), None);
         assert_eq!(parse_pack_key("pack-"), None);
@@ -2136,7 +2128,7 @@ mod tests {
     fn fake_repack_output(plan: &GcPlan) -> RepackOutput {
         let mut output = RepackOutput::default();
         for (job_index, job) in plan.repack_jobs.iter().enumerate() {
-            let new_pack = Hash32::digest([b'N', job_index as u8]);
+            let new_pack = PackHash::digest([b'N', job_index as u8]);
             let mut offset = 0u64;
             for copy in &job.copies {
                 output.locations.insert(

@@ -15,7 +15,7 @@ use std::time::Duration;
 use hestia::chunker::pack_cache_key;
 use hestia::manifest::{Hash32, Manifest, PathHash};
 use hestia::pipeline::{AccessLog, now_unix};
-use hestia::substituter::{ManifestStore, Substituter};
+use hestia::substituter::{ManifestStore, Substituter, verify_packs};
 
 use support::common::{TEST_ROOT_KEY, pipeline_context, store_entry, to_path_set};
 use support::fake_gha::FakeGha;
@@ -421,6 +421,168 @@ async fn nar_round_trips_with_matching_hash() {
 }
 
 #[tokio::test]
+async fn drv_closure_bypasses_upstream_filter_and_imports_into_a_fresh_store() {
+    timed(async {
+        // The prefetch endpoint: one request streams the whole closure in
+        // `nix-store --export` format; `nix-store --import` is the format
+        // oracle.
+        let Some(store) = ScratchStore::create() else {
+            return;
+        };
+        let drv = store.instantiate_drv("closure-upstream-filter");
+        let references = match store
+            .database()
+            .query(&drv.to_string_lossy())
+            .expect("store database query failed")
+        {
+            hestia::pathinfo::Lookup::Found(info) => info.references,
+            other => panic!("drv must be valid in the store database, got {other:?}"),
+        };
+        let signed_reference = store.store_dir_path().join(
+            references
+                .iter()
+                .find(|reference| reference.to_string().ends_with(".drv"))
+                .expect("drv must have an input derivation")
+                .to_string(),
+        );
+        store.sign_path(&signed_reference, "cache.nixos.org-1");
+        let unrelated_upstream = store.add_fixture("unrelated-upstream", 13);
+        store.sign_path(&unrelated_upstream, "cache.nixos.org-1");
+
+        let fake = FakeGha::start().await;
+        let http = reqwest::Client::new();
+        let ctx = pipeline_context(&fake, &http, store.database());
+        let stats = ctx
+            .run(
+                to_path_set(&[&drv, &unrelated_upstream]),
+                BTreeSet::new(),
+                now_unix(),
+            )
+            .await
+            .expect("pipeline run failed");
+        assert_eq!(stats.paths_received, 2);
+        assert_eq!(stats.skipped_upstream, 1);
+
+        let substituter = RunningSubstituter::start(&fake, &http, &store).await;
+
+        let response = substituter
+            .get(&http, &format!("closure/{}", path_hash_str(&drv)))
+            .await;
+        assert_eq!(response.status(), 200);
+        let body = response.bytes().await.expect("reading export stream");
+
+        let destination = store.create_destination();
+        let mut import = tokio::process::Command::new("nix-store")
+            .args([
+                "--store",
+                &destination.uri,
+                "--option",
+                "require-sigs",
+                "false",
+                "--import",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawning nix-store --import failed");
+        {
+            use tokio::io::AsyncWriteExt as _;
+            let mut stdin = import.stdin.take().unwrap();
+            stdin.write_all(&body).await.unwrap();
+        }
+        let output = import.wait_with_output().await.unwrap();
+        assert!(
+            output.status.success(),
+            "nix-store --import failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        // The whole drv closure landed, including the upstream-signed input.
+        assert_trees_equal(&drv, &destination.physical_path(&drv));
+        assert_trees_equal(
+            &signed_reference,
+            &destination.physical_path(&signed_reference),
+        );
+
+        // Prefetched paths count as accessed (GC liveness).
+        let accessed = substituter.access_log.snapshot();
+        assert!(accessed.contains(&path_hash_of(&drv)));
+        assert!(accessed.contains(&path_hash_of(&signed_reference)));
+
+        // Unknown roots are a 404, not a partial stream.
+        let miss = substituter
+            .get(&http, "closure/00000000000000000000000000000000")
+            .await;
+        assert_eq!(miss.status(), 404);
+
+        let filtered_fake = FakeGha::start().await;
+        let filtered_ctx = hestia::pipeline::PipelineContext {
+            filter_drv_closures: true,
+            ..pipeline_context(&filtered_fake, &http, store.database())
+        };
+        let stats = filtered_ctx
+            .run(
+                to_path_set(&[&drv, &unrelated_upstream]),
+                BTreeSet::new(),
+                now_unix(),
+            )
+            .await
+            .expect("pipeline run failed");
+        assert_eq!(stats.skipped_upstream, 2);
+
+        let filtered_substituter = RunningSubstituter::start(&filtered_fake, &http, &store).await;
+        let external_references = filtered_substituter
+            .get(
+                &http,
+                &format!("closure/{}/external-references", path_hash_str(&drv)),
+            )
+            .await;
+        assert_eq!(external_references.status(), 200);
+        assert_eq!(
+            external_references.text().await.unwrap(),
+            signed_reference.display().to_string()
+        );
+
+        let filtered_destination = store.create_destination();
+        let installable = format!(
+            "/nix/store/{}^*",
+            drv.file_name().unwrap().to_string_lossy()
+        );
+        let nix_config = format!(
+            "experimental-features = nix-command\nsubstitute = true\nsubstituters = {}\nrequire-sigs = false\n",
+            substituter.store_url
+        );
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_hestia"))
+            .arg("prefetch")
+            .arg("--listen")
+            .arg(
+                filtered_substituter
+                    .base_url
+                    .strip_prefix("http://")
+                    .unwrap(),
+            )
+            .arg(installable)
+            .env("NIX_REMOTE", &filtered_destination.uri)
+            .env("NIX_CONFIG", nix_config)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "hestia prefetch failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_trees_equal(&drv, &filtered_destination.physical_path(&drv));
+        assert_trees_equal(
+            &signed_reference,
+            &filtered_destination.physical_path(&signed_reference),
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn nix_copy_substitutes_into_fresh_store() {
     timed(async {
         // The key end-to-end test: nix itself copies a closure out of
@@ -508,6 +670,92 @@ async fn evicted_pack_turns_nar_requests_into_404() {
         assert!(
             !destination.physical_path(&fixture).exists(),
             "no partial path may be registered after a failed substitution"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn evicted_pack_negative_caches_narinfo() {
+    timed(async {
+        let Some(store) = ScratchStore::create() else {
+            return;
+        };
+        let fixture = store.add_fixture("neg-cache", 87);
+
+        let fake = FakeGha::start().await;
+        let http = reqwest::Client::new();
+        let manifest = push_paths(&fake, &http, &store, &[&fixture]).await;
+        let substituter = RunningSubstituter::start(&fake, &http, &store).await;
+
+        let pack_hash = *manifest.packs.keys().next().expect("one pack uploaded");
+        fake.evict(&http, &pack_cache_key(&pack_hash)).await;
+
+        // The eviction is not known yet.
+        let response = substituter.narinfo(&http, &fixture).await;
+        assert_eq!(response.status(), 200);
+        let narinfo = parse_narinfo(&response.text().await.unwrap());
+
+        // The NAR request discovers the evicted pack ...
+        let response = substituter.get(&http, &narinfo["URL"]).await;
+        assert_eq!(response.status(), 404);
+
+        // ... and from now on the narinfo misses too.
+        let response = substituter.narinfo(&http, &fixture).await;
+        assert_eq!(
+            response.status(),
+            404,
+            "narinfo must miss once the pack is known to be evicted"
+        );
+
+        // A manifest replacement resets the negative cache.
+        substituter.manifest.set(manifest.clone());
+        let response = substituter.narinfo(&http, &fixture).await;
+        assert_eq!(
+            response.status(),
+            200,
+            "a fresh manifest must clear the negative cache"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn eager_pack_verification_marks_evicted_packs_upfront() {
+    timed(async {
+        let Some(store) = ScratchStore::create() else {
+            return;
+        };
+        let fixture = store.add_fixture("eager-verify", 91);
+
+        let fake = FakeGha::start().await;
+        let http = reqwest::Client::new();
+        let manifest = push_paths(&fake, &http, &store, &[&fixture]).await;
+        let substituter = RunningSubstituter::start(&fake, &http, &store).await;
+
+        // One pack listed, zero threshold: verification must bail out
+        // without marking anything.
+        verify_packs(&fake.rest(&http), &substituter.manifest, 0).await;
+        assert_eq!(
+            substituter.narinfo(&http, &fixture).await.status(),
+            200,
+            "a bailed-out verification must not mark packs missing"
+        );
+
+        let pack_hash = *manifest.packs.keys().next().expect("one pack uploaded");
+        fake.evict(&http, &pack_cache_key(&pack_hash)).await;
+
+        // The listing reveals the eviction before Nix ever asks.
+        verify_packs(&fake.rest(&http), &substituter.manifest, 1000).await;
+        assert_eq!(
+            substituter.narinfo(&http, &fixture).await.status(),
+            404,
+            "eager verification must turn the narinfo into a miss"
+        );
+        assert_eq!(
+            pack_download_count(&fake),
+            0,
+            "no pack download may have been attempted"
         );
     })
     .await;

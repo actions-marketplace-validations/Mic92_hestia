@@ -62,12 +62,34 @@ inputs:
       `upstream-cache-filter`.
     required: false
     default: ""
+  filter-drv-closures:
+    description: >
+      Apply upstream-cache-filter to registered derivation closures. Requires
+      `upstream-cache-filter`; use `hestia prefetch` to retain bulk closure
+      fetching.
+    required: false
+    default: "false"
+  read-only:
+    description: >
+      Substitute from the cache but never write to it: no post-build-hook,
+      no drain, and the daemon refuses uploads. For jobs that should only
+      consume what a central job cached.
+    required: false
+    default: "false"
   no-closure:
     description: >
       Cache built paths only, without their runtime closure (dependencies
       stay on upstream caches).
     required: false
     default: "false"
+  wait-manifest-version:
+    description: >
+      Wait up to 60s at daemon startup until the cache manifest has at least
+      this version. Matrix build jobs pass the eval job's `manifest-version`
+      output so the just-uploaded drv closures are visible despite GHA cache
+      lookup lag.
+    required: false
+    default: "0"
 
 # If both `binary` and `version` are explicitly empty, the action only
 # captures and exports the cache tokens (ACTIONS_RUNTIME_TOKEN / ACTIONS_RESULTS_URL).

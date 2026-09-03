@@ -8,6 +8,8 @@ mod support;
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use hestia::manifest::PathHash;
 use hestia::pathinfo::StoreDatabase;
@@ -154,6 +156,56 @@ async fn closure_expansion_pushes_dependencies() {
     let root = &manifest.roots[TEST_ROOT_KEY];
     assert!(root.paths.contains(&path_hash_of(&top)));
     assert!(root.paths.contains(&path_hash_of(&dep)));
+}
+
+#[tokio::test]
+async fn registered_drv_is_pushed_with_its_input_closure() {
+    // Eval-only jobs register .drv paths from nix-eval-jobs via
+    // `hestia hook`; the drain must cache the drv plus its input closure
+    // so build jobs can run `nix build /nix/store/<hash>-x.drv^*`.
+    let Some(store) = ScratchStore::create() else {
+        return;
+    };
+    let drv = store.instantiate_drv("eval-only");
+
+    // Oracle: the drv's registered references (input drv + source).
+    let references = match store
+        .database()
+        .query(&drv.to_string_lossy())
+        .expect("store database query failed")
+    {
+        hestia::pathinfo::Lookup::Found(info) => info.references,
+        other => panic!("drv must be valid in the store database, got {other:?}"),
+    };
+    assert!(
+        references.len() >= 2,
+        "drv must reference its input drv and input source, got {references:?}"
+    );
+
+    let fake = FakeGha::start().await;
+    let http = reqwest::Client::new();
+    let ctx = context(&fake, &http, store.database());
+
+    let stats = ctx
+        .run(to_path_set(&[&drv]), BTreeSet::new(), now_unix())
+        .await
+        .expect("pipeline run failed");
+
+    assert_eq!(stats.paths_received, 1);
+    assert_eq!(stats.pushed as usize, 1 + references.len());
+
+    let (_, manifest) = committed_manifest(&fake, &http)
+        .await
+        .expect("manifest committed");
+    assert!(manifest.paths.contains_key(&path_hash_of(&drv)));
+    for reference in &references {
+        let path = store.store_dir_path().join(reference.to_string());
+        assert!(
+            manifest.paths.contains_key(&path_hash_of(&path)),
+            "input {reference} must be cached"
+        );
+    }
+    assert_all_chunks_locatable(&manifest);
 }
 
 #[tokio::test]
@@ -554,4 +606,55 @@ async fn small_pack_target_splits_a_drain_into_multiple_packs() {
         .expect("manifest committed");
     assert_eq!(manifest.packs.len(), stats.packs_uploaded);
     assert_all_chunks_locatable(&manifest);
+}
+
+/// A read-only runtime token skips the write pipeline entirely: nothing is
+/// reserved, nothing is uploaded, and no manifest is committed. The drain
+/// still succeeds so the post-step never marks the job failed.
+#[tokio::test]
+async fn read_only_token_skips_the_write_pipeline() {
+    let Some(store) = ScratchStore::create() else {
+        return;
+    };
+    let fixture = store.add_fixture("read-only", 3);
+
+    let fake = FakeGha::start().await;
+    fake.deny_writes();
+    let http = reqwest::Client::new();
+    let ctx = PipelineContext {
+        read_only: Arc::new(AtomicBool::new(true)),
+        ..context(&fake, &http, store.database())
+    };
+
+    let stats = ctx
+        .run(to_path_set(&[&fixture]), BTreeSet::new(), now_unix())
+        .await
+        .expect("read-only drain must succeed");
+
+    assert_eq!(stats.paths_received, 1);
+    assert_eq!(stats.pushed, 0);
+    assert_eq!(stats.packs_uploaded, 0);
+    assert_eq!(stats.manifest_version, 0);
+    assert_eq!(pack_count(&fake, &http).await, 0);
+    assert!(committed_manifest(&fake, &http).await.is_none());
+}
+
+/// The startup probe reports a read-only token against a backend that
+/// denies writes, and a writable one otherwise.
+#[tokio::test]
+async fn write_probe_detects_a_read_only_token() {
+    let http = reqwest::Client::new();
+
+    let writable = FakeGha::start().await;
+    assert!(
+        writable.twirp(&http).probe_writable().await.unwrap(),
+        "a normal backend must probe as writable"
+    );
+
+    let read_only = FakeGha::start().await;
+    read_only.deny_writes();
+    assert!(
+        !read_only.twirp(&http).probe_writable().await.unwrap(),
+        "a write-denying backend must probe as read-only"
+    );
 }

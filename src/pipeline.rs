@@ -5,8 +5,9 @@
 //! 1. Query path info from the store database for every buffered path,
 //!    expanded to its runtime closure unless disabled.
 //! 2. Filter: invalid paths, upstream-signed paths (when the upstream
-//!    cache filter is enabled), paths already in the manifest (those get
-//!    their `last_pushed` clock bumped instead).
+//!    cache filter is enabled; derivation closures bypass it unless
+//!    explicitly configured otherwise), paths already in the manifest
+//!    (those get their `last_pushed` clock bumped instead).
 //! 3. Chunk each new path (FastCDC over NAR events) and verify the chunked
 //!    representation reproduces the NAR hash recorded by Nix.
 //! 4. Pack new chunks, upload the pack (Twirp reserve → Azure PUT →
@@ -16,6 +17,7 @@
 //!    SaveMutable handles write conflicts by re-merging.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,18 +29,41 @@ use crate::gha::twirp::{DownloadUrl, Reservation, TwirpClient};
 use crate::manifest::{Manifest, PackInfo, PathEntry, PathHash, Root};
 use crate::pathinfo::{Error as PathInfoError, Lookup, PathInfo, StoreDatabase};
 use crate::protocol::DrainStats;
+use crate::refnorm::RefTable;
 use crate::substituter::ManifestStore;
 use crate::upstream::UpstreamFilter;
 use futures_util::{StreamExt as _, TryStreamExt as _};
 
-/// SaveMutable family prefix for the manifest ("m" → keys `m#1`, `m#2`, …).
-pub const MANIFEST_PREFIX: &str = "m";
+/// SaveMutable family prefix for the manifest ("m3" → keys `m3#1`, `m3#2`,
+/// …). Bumped on every chunk-format change, because old chunks never dedup
+/// against new ones: "m" → "m2" for reference normalization, "m2" → "m3"
+/// for the 64/256/1024 KiB FastCDC parameters. A fresh namespace ignores
+/// the old manifest rather than carrying dead entries forward; its
+/// orphaned packs age out through GC and eviction.
+pub const MANIFEST_PREFIX: &str = "m3";
 
 /// Compressed bytes per pack before a new pack is started.
 pub const PACK_TARGET_SIZE: u64 = 64 * 1024 * 1024;
 
 /// How many packs upload concurrently during a drain.
 const UPLOAD_CONCURRENCY: usize = 4;
+
+/// Upper bound on paths chunked and NAR-verified concurrently; the actual
+/// width is capped at the CPU count.
+const CHUNK_CONCURRENCY: usize = 32;
+
+/// Upper bound on the summed NAR size of paths chunked and verified
+/// concurrently. The path-count cap alone does not bound memory: a few
+/// multi-hundred-MiB paths in flight at once would stack their buffers.
+/// Large paths serialize against this budget instead; small paths are
+/// unaffected.
+const CHUNK_INFLIGHT_NAR_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Semaphore permits for one path's chunk-and-verify stage: its NAR size,
+/// clamped so a path larger than the whole budget still runs (alone).
+fn chunk_permits(nar_size: u64) -> u32 {
+    nar_size.clamp(1, CHUNK_INFLIGHT_NAR_BYTES) as u32
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -190,6 +215,9 @@ pub struct PipelineContext {
     /// Substituted dependencies never trigger the post-build-hook, so
     /// without expansion they are never cached.
     pub expand_closure: bool,
+    /// Apply the upstream filter to derivation closure members instead of
+    /// keeping those closures self-contained.
+    pub filter_drv_closures: bool,
     /// Manifest root key, e.g. `main-x86_64-linux`.
     pub root_key: String,
     /// Workflow run id (`$GITHUB_RUN_ID`); see [`Root::merge`].
@@ -200,6 +228,12 @@ pub struct PipelineContext {
     /// Compressed bytes per pack ([`PACK_TARGET_SIZE`] in production; tests
     /// use small values to exercise pack splitting).
     pub pack_target_size: u64,
+    /// The write pipeline is skipped so a drain is a clean no-op. Set by
+    /// `serve --read-only`, or by a background probe at startup
+    /// ([`crate::serve`]) when the runtime token has no writable cache
+    /// scope (`check_run`, fork `pull_request`) and the first reservation
+    /// would fail anyway.
+    pub read_only: Arc<AtomicBool>,
     /// Where committed manifests are published for the substituter.
     ///
     /// Read-your-writes: the cache service's lookups are eventually
@@ -214,6 +248,23 @@ pub struct PipelineContext {
 struct PreparedPath {
     hash: PathHash,
     entry: PathEntry,
+}
+
+/// A path that chunked and passed NAR verification.
+struct ReadyPath {
+    info: PathInfo,
+    chunked: chunker::ChunkedPath,
+    nar_hash: crate::manifest::NarHash,
+    nar_size: u64,
+    elapsed: std::time::Duration,
+}
+
+/// Result of the concurrent chunk-and-verify stage for one path.
+enum Verified {
+    // Boxed: far larger than the failure variants.
+    Ready(Box<ReadyPath>),
+    ChunkFailed,
+    VerifyFailed,
 }
 
 impl PipelineContext {
@@ -256,6 +307,10 @@ impl PipelineContext {
             return Ok(stats);
         }
 
+        if self.read_only.load(Ordering::Relaxed) {
+            return Ok(stats);
+        }
+
         let load_started = std::time::Instant::now();
         let (loaded_version, loaded) = self.load_manifest_versioned().await?;
 
@@ -277,12 +332,28 @@ impl PipelineContext {
         // Blocking sqlite I/O happens off the async runtime.
         let store = self.store.clone();
         let expand_closure = self.expand_closure;
-        let lookups = tokio::task::spawn_blocking(move || {
-            if expand_closure {
-                store.query_closure(paths)
+        let filter_drv_closures = self.filter_drv_closures;
+        let (lookups, upstream_filter_bypass) = tokio::task::spawn_blocking(move || {
+            let bypass_roots: BTreeSet<String> = if expand_closure && !filter_drv_closures {
+                paths
+                    .iter()
+                    .filter(|path| path.ends_with(".drv"))
+                    .cloned()
+                    .collect()
             } else {
-                store.query_batch(paths)
-            }
+                BTreeSet::new()
+            };
+            let lookups = if expand_closure {
+                store.query_closure(paths)?
+            } else {
+                store.query_batch(paths)?
+            };
+            let bypass: BTreeSet<String> = store
+                .query_closure(bypass_roots)?
+                .into_iter()
+                .map(|(path, _)| path)
+                .collect();
+            Ok::<_, PathInfoError>((lookups, bypass))
         })
         .await
         .expect("store database query task panicked")?;
@@ -308,7 +379,9 @@ impl PipelineContext {
                 }
             };
 
-            if self.upstream.is_upstream_signed(&info.signatures) {
+            if !upstream_filter_bypass.contains(&path)
+                && self.upstream.is_upstream_signed(&info.signatures)
+            {
                 stats.skipped_upstream += 1;
                 continue;
             }
@@ -331,66 +404,111 @@ impl PipelineContext {
 
         stats.load_ms = load_started.elapsed().as_millis() as u64;
 
-        // Pipelined chunk → compress → pack → upload: the producer chunks
-        // paths sequentially, compresses their new chunks in parallel
-        // across cores, and seals packs at the target size; sealed packs
-        // flow through a bounded channel to the uploader, so network
-        // transfer overlaps with the CPU work for later paths.
+        // Three stages joined below, each feeding the next over a bounded
+        // channel: prepare (chunk + verify concurrently, then dedup),
+        // pack (compress concurrently, then seal packs), upload. The
+        // CPU-heavy chunk/verify and compress steps run across cores; the
+        // dedup and packing glue is serial but cheap.
+        let concurrency = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(CHUNK_CONCURRENCY);
+        let (chunks_tx, chunks_rx) = tokio::sync::mpsc::channel::<Vec<chunker::Chunk>>(concurrency);
         let (pack_tx, pack_rx) = tokio::sync::mpsc::channel::<chunker::Pack>(2);
 
-        let producer = async {
+        let prepare = async {
             let mut prepared: Vec<PreparedPath> = Vec::new();
-            // Stage timers accumulate as Durations and convert to ms once:
-            // per-path as_millis() truncation would drop up to ~1 ms per
-            // path, systematically underreporting drains of many small
-            // paths.
+            // Summed as a Duration, converted once: per-path as_millis()
+            // truncation would underreport drains of many small paths.
             let mut chunk_time = std::time::Duration::ZERO;
-            let mut pack_time = std::time::Duration::ZERO;
-            // Chunks of earlier prepared paths in this batch (cross-path dedup).
+            let mut failed_chunking = 0usize;
+            let mut failed_verification = 0usize;
+            // Chunks already emitted for this batch (cross-path dedup).
             let mut batch_chunks: BTreeSet<crate::manifest::ChunkHash> = BTreeSet::new();
-            let mut builder = PackBuilder::new();
 
-            'paths: for (path, info) in to_push {
-                let chunk_started = std::time::Instant::now();
-                // Per-path chunking failures (unreadable files, NAR contents
-                // hestia cannot represent) are skipped, not propagated: a
-                // pipeline error would re-buffer the whole batch, and a
-                // deterministic failure would then keep every later drain --
-                // including the final shutdown drain -- from caching
-                // anything at all.
-                let chunked = match chunk_path(&path).await {
-                    Ok(chunked) => chunked,
-                    Err(err) => {
-                        eprintln!("hestia: NOT uploading {path}: chunking failed: {err}");
-                        stats.failed_chunking += 1;
+            // Per-path work is single-threaded, so running several at once
+            // is what fills the cores. Chunking or verification failures are
+            // skipped, not propagated: a pipeline error would re-buffer the
+            // whole batch, and a deterministic failure would then keep every
+            // later drain (including the shutdown drain) from caching
+            // anything.
+            let inflight = Arc::new(tokio::sync::Semaphore::new(
+                CHUNK_INFLIGHT_NAR_BYTES as usize,
+            ));
+            let mut verified = futures_util::stream::iter(to_push)
+                .map(|(path, info)| {
+                    let inflight = inflight.clone();
+                    tokio::spawn(async move {
+                        let _permit = inflight
+                            .acquire_many(chunk_permits(info.nar_size))
+                            .await
+                            .expect("in-flight NAR byte semaphore is never closed");
+                        let started = std::time::Instant::now();
+                        // The path's own references drive both normalization
+                        // (so chunks stay stable across dependency-hash
+                        // changes) and the read-side restore.
+                        let refs = RefTable::new(&info.references);
+                        let chunked = match chunk_path(&path, &refs).await {
+                            Ok(chunked) => chunked,
+                            Err(err) => {
+                                eprintln!("hestia: NOT uploading {path}: chunking failed: {err}");
+                                return Verified::ChunkFailed;
+                            }
+                        };
+                        let chunk_map = chunked.chunk_map();
+                        // Integrity gate: the chunked representation must
+                        // reproduce the NAR hash Nix recorded. A mismatch
+                        // means hestia would serve corrupt data; never upload.
+                        let (nar_hash, nar_size) =
+                            match nar_hash_from_chunks(&chunked.tree, &chunk_map, &refs).await {
+                                Ok(result) => result,
+                                Err(err) => {
+                                    eprintln!(
+                                        "hestia: NOT uploading {path}: NAR replay failed: {err}"
+                                    );
+                                    return Verified::ChunkFailed;
+                                }
+                            };
+                        if nar_hash != info.nar_hash || nar_size != info.nar_size {
+                            eprintln!(
+                                "hestia: NOT uploading {path}: chunked NAR hash {nar_hash} (size \
+                                 {nar_size}) does not match the store's record {} (size {}); \
+                                 this indicates a chunker bug or store corruption",
+                                info.nar_hash, info.nar_size
+                            );
+                            return Verified::VerifyFailed;
+                        }
+                        Verified::Ready(Box::new(ReadyPath {
+                            info,
+                            chunked,
+                            nar_hash,
+                            nar_size,
+                            elapsed: started.elapsed(),
+                        }))
+                    })
+                })
+                .buffer_unordered(concurrency);
+
+            while let Some(joined) = verified.next().await {
+                let ready = match joined.expect("chunk task panicked") {
+                    Verified::Ready(ready) => ready,
+                    Verified::ChunkFailed => {
+                        failed_chunking += 1;
+                        continue;
+                    }
+                    Verified::VerifyFailed => {
+                        failed_verification += 1;
                         continue;
                     }
                 };
-                let chunk_map = chunked.chunk_map();
-
-                // Integrity gate: the chunked representation must reproduce
-                // the NAR hash Nix recorded for this path. A mismatch means
-                // hestia would serve corrupt data; never upload it.
-                let (nar_hash, nar_size) =
-                    match nar_hash_from_chunks(&chunked.tree, &chunk_map).await {
-                        Ok(result) => result,
-                        Err(err) => {
-                            eprintln!("hestia: NOT uploading {path}: NAR replay failed: {err}");
-                            stats.failed_chunking += 1;
-                            continue;
-                        }
-                    };
-                chunk_time += chunk_started.elapsed();
-                if nar_hash != info.nar_hash || nar_size != info.nar_size {
-                    eprintln!(
-                        "hestia: NOT uploading {path}: chunked NAR hash {nar_hash} (size \
-                         {nar_size}) does not match the store's record {} (size {}); \
-                         this indicates a chunker bug or store corruption",
-                        info.nar_hash, info.nar_size
-                    );
-                    stats.failed_verification += 1;
-                    continue;
-                }
+                let ReadyPath {
+                    info,
+                    chunked,
+                    nar_hash,
+                    nar_size,
+                    elapsed,
+                } = *ready;
+                chunk_time += elapsed;
 
                 let new_chunks: Vec<chunker::Chunk> = chunked
                     .chunks
@@ -399,28 +517,6 @@ impl PipelineContext {
                         !current.chunks.contains_key(&chunk.hash) && batch_chunks.insert(chunk.hash)
                     })
                     .collect();
-
-                let mut pack_started = std::time::Instant::now();
-                let frames = tokio::task::spawn_blocking(move || compress_chunks(new_chunks))
-                    .await
-                    .expect("compression task panicked")?;
-                for frame in frames {
-                    builder.add_compressed(frame.hash, &frame.frame, frame.uncompressed_size);
-                    if builder.compressed_size() >= self.pack_target_size {
-                        let pack = std::mem::take(&mut builder).finish();
-                        // Pause the pack timer across the send: a full
-                        // channel blocks on upload backpressure, which must
-                        // not be booked as packing time.
-                        pack_time += pack_started.elapsed();
-                        if pack_tx.send(pack).await.is_err() {
-                            // Uploader gone: it failed, and try_join below
-                            // reports its error; stop producing.
-                            break 'paths;
-                        }
-                        pack_started = std::time::Instant::now();
-                    }
-                }
-                pack_time += pack_started.elapsed();
 
                 prepared.push(PreparedPath {
                     hash: info.path_hash(),
@@ -440,17 +536,55 @@ impl PipelineContext {
                         last_pushed: now,
                     },
                 });
+
+                if !new_chunks.is_empty() && chunks_tx.send(new_chunks).await.is_err() {
+                    // Packer gone: it failed, and try_join below reports its
+                    // error; stop producing.
+                    break;
+                }
+            }
+            drop(chunks_tx);
+            Ok::<_, Error>((prepared, chunk_time, failed_chunking, failed_verification))
+        };
+
+        let pack = async {
+            let mut pack_time = std::time::Duration::ZERO;
+            let mut builder = PackBuilder::new();
+            // Compress paths' new-chunk sets concurrently; frames arrive out
+            // of order, which is fine -- packs are content-addressed.
+            let chunk_stream = futures_util::stream::unfold(chunks_rx, |mut rx| async move {
+                rx.recv().await.map(|chunks| (chunks, rx))
+            });
+            let compressed = chunk_stream
+                .map(|new_chunks| tokio::task::spawn_blocking(move || compress_chunks(new_chunks)))
+                .buffer_unordered(concurrency);
+            tokio::pin!(compressed);
+
+            'pack: while let Some(joined) = compressed.next().await {
+                let frames = joined.expect("compression task panicked")?;
+                let mut pack_started = std::time::Instant::now();
+                for frame in frames {
+                    builder.add_compressed(frame.hash, &frame.frame, frame.uncompressed_size);
+                    if builder.compressed_size() >= self.pack_target_size {
+                        let sealed = std::mem::take(&mut builder).finish();
+                        // Pause the pack timer across the send: a full
+                        // channel blocks on upload backpressure, which must
+                        // not be booked as packing time.
+                        pack_time += pack_started.elapsed();
+                        if pack_tx.send(sealed).await.is_err() {
+                            break 'pack;
+                        }
+                        pack_started = std::time::Instant::now();
+                    }
+                }
+                pack_time += pack_started.elapsed();
             }
             if !builder.is_empty() {
-                // A send failure means the uploader failed; try_join below
-                // reports its error, the producer's result is discarded.
                 let _ = pack_tx.send(builder.finish()).await;
             }
-            // pack_tx drops here, ending the consumer's stream.
+            // pack_tx drops here, ending the uploader's stream.
             drop(pack_tx);
-            stats.chunk_ms = chunk_time.as_millis() as u64;
-            stats.pack_ms = pack_time.as_millis() as u64;
-            Ok::<_, Error>(prepared)
+            Ok::<_, Error>(pack_time)
         };
 
         let upload_started = std::time::Instant::now();
@@ -474,7 +608,12 @@ impl PipelineContext {
                 .await
         };
 
-        let (prepared, uploads) = tokio::try_join!(producer, consumer)?;
+        let ((prepared, chunk_time, failed_chunking, failed_verification), pack_time, uploads) =
+            tokio::try_join!(prepare, pack, consumer)?;
+        stats.failed_chunking += failed_chunking;
+        stats.failed_verification += failed_verification;
+        stats.chunk_ms = chunk_time.as_millis() as u64;
+        stats.pack_ms = pack_time.as_millis() as u64;
         // Paths the producer rejected (failed verification or chunking)
         // must not enter the committed root: it would pin hashes the
         // manifest cannot serve.
@@ -609,6 +748,15 @@ mod tests {
         assert!(!arch.is_empty() && !os.is_empty(), "system: {system}");
         assert!(!["x86", "arm", "macos"].contains(&arch), "arch: {arch}");
         assert_ne!(os, "macos", "os must use the Nix spelling");
+    }
+
+    #[test]
+    fn chunk_permits_clamp_to_the_budget() {
+        assert_eq!(chunk_permits(0), 1);
+        assert_eq!(chunk_permits(4096), 4096);
+        // A path bigger than the whole budget must still get permits it can
+        // actually acquire (it runs alone).
+        assert_eq!(u64::from(chunk_permits(u64::MAX)), CHUNK_INFLIGHT_NAR_BYTES);
     }
 
     #[test]

@@ -46,6 +46,10 @@ function getInput(name) {
   return (process.env[`INPUT_${name.toUpperCase()}`] || '').trim();
 }
 
+function readOnly() {
+  return getInput('read-only') === 'true';
+}
+
 /**
  * Save a value for this invocation's post step (the runner exposes it there
  * as STATE_<name>). Unlike exported environment variables, state is not
@@ -280,7 +284,9 @@ function writeHookShim(installDir, hestiaBin, socket) {
 function configureNix(installDir, listen, hookShim) {
   // nix has a single post-build-hook slot and our conf wins (applied last,
   // see below): warn instead of silently disabling a pre-existing hook.
-  const show = spawnSync('nix', ['config', 'show', 'post-build-hook'], { encoding: 'utf8' });
+  const show = hookShim
+    ? spawnSync('nix', ['config', 'show', 'post-build-hook'], { encoding: 'utf8' })
+    : { status: 1 };
   const previousHook = show.status === 0 ? show.stdout.trim() : '';
   if (previousHook) {
     console.log(
@@ -294,7 +300,7 @@ function configureNix(installDir, listen, hookShim) {
     conf,
     '# written by the hestia-cache action\n' +
       `extra-substituters = http://${listen}?trusted=true&priority=30\n` +
-      `post-build-hook = ${hookShim}\n` +
+      (hookShim ? `post-build-hook = ${hookShim}\n` : '') +
       'fallback = true\n' +
       // Without this, nix's on-disk narinfo cache remembers a 404 for an
       // hour: on persistent self-hosted runners the next job would skip
@@ -356,8 +362,18 @@ function serveFlags() {
   for (const name of getInput('upstream-cache-key-names').split(/\s+/).filter(Boolean)) {
     flags.push('--upstream-cache-key-name', name);
   }
+  if (getInput('filter-drv-closures') === 'true') {
+    flags.push('--filter-drv-closures');
+  }
   if (getInput('no-closure') === 'true') {
     flags.push('--no-closure');
+  }
+  if (readOnly()) {
+    flags.push('--read-only');
+  }
+  const waitManifestVersion = getInput('wait-manifest-version');
+  if (waitManifestVersion && waitManifestVersion !== '0') {
+    flags.push('--wait-manifest-version', waitManifestVersion);
   }
   return flags;
 }
@@ -366,10 +382,19 @@ function serveFlags() {
 function startDaemon(hestiaBin, listen, socket, logFile) {
   const log = fs.openSync(logFile, 'a');
   const args = ['serve', '--listen', listen, '--socket', socket, ...serveFlags()];
+  // GITHUB_TOKEN enables the daemon's upfront pack verification (needs
+  // actions:read; without it the REST listing 403s and the daemon falls
+  // back to lazy eviction detection). Spawn-env only: not exported to
+  // later job steps.
+  const env = { ...process.env }; // carries ACTIONS_RUNTIME_TOKEN / ACTIONS_RESULTS_URL
+  const githubToken = getInput('github-token');
+  if (githubToken && !env.GITHUB_TOKEN) {
+    env.GITHUB_TOKEN = githubToken;
+  }
   const daemon = spawn(hestiaBin, args, {
     detached: true,
     stdio: ['ignore', log, log],
-    env: process.env, // carries ACTIONS_RUNTIME_TOKEN / ACTIONS_RESULTS_URL
+    env,
   });
   // spawn failures (ENOEXEC from a wrong-arch binary, EACCES, ...) surface
   // as an async 'error' event; without a listener Node dies with an opaque
@@ -439,7 +464,10 @@ async function main() {
   const socket = getInput('socket') || path.join(installDir, 'hook.sock');
 
   const hestiaBin = await installBinary(installDir);
-  const hookShim = writeHookShim(installDir, hestiaBin, socket);
+  // Read-only: no post-build-hook, so nothing is registered (and chunked)
+  // in the first place; --read-only additionally makes the daemon refuse
+  // writes from other clients (hestia matrix, manual hooks, final drain).
+  const hookShim = readOnly() ? null : writeHookShim(installDir, hestiaBin, socket);
   configureNix(installDir, listen, hookShim);
   const daemonPid = startDaemon(hestiaBin, listen, socket, logFile);
   await waitForReadiness(listen, logFile, daemonPid);
@@ -458,6 +486,7 @@ async function main() {
   saveState('socket', socket);
   saveState('serveLog', logFile);
   saveState('drainTimeout', getInput('drain-timeout') || '300');
+  saveState('readOnly', readOnly() ? 'true' : '');
   saveState('daemonPid', String(daemonPid));
 }
 

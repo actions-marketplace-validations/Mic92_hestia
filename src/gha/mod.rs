@@ -53,6 +53,13 @@ pub enum Error {
 
     #[error("gave up after {attempts} conflicting attempts to save {key}")]
     Conflict { key: String, attempts: u32 },
+
+    #[error(
+        "cache write denied ({reason}): the runtime token is read-only, so nothing can be \
+         cached. Expected for events whose token has no writable cache scopes (check_run, \
+         fork pull_request). The build is unaffected; its paths are rebuilt next time."
+    )]
+    WriteDenied { reason: String },
 }
 
 impl Error {
@@ -60,5 +67,10 @@ impl Error {
     /// (CAS semantics: somebody else already stored this key+version).
     pub fn is_already_exists(&self) -> bool {
         matches!(self, Error::Twirp { code, .. } if code == "already_exists")
+    }
+
+    /// True if this error is a Twirp `not_found` response.
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, Error::Twirp { code, .. } if code == "not_found")
     }
 }

@@ -19,6 +19,11 @@ pub struct Cli {
 pub enum Command {
     /// Run the per-job daemon: hook listener + substituter HTTP server.
     Serve(ServeArgs),
+    /// Evaluate a flake with nix-eval-jobs and emit a GitHub Actions build
+    /// matrix (drv closures registered for upload).
+    Matrix(MatrixArgs),
+    /// Fetch a cached closure and prepare its external references.
+    Prefetch(PrefetchArgs),
     /// Send $OUT_PATHS from a Nix post-build-hook to the daemon.
     Hook(HookArgs),
     /// Tell the daemon to upload pending paths and commit the manifest.
@@ -67,13 +72,74 @@ pub struct ServeArgs {
     )]
     pub upstream_cache_key_names: Vec<String>,
 
+    /// Apply --upstream-cache-filter to registered derivation closures.
+    /// Use `hestia prefetch` to retain bulk closure fetching.
+    #[arg(long, requires = "upstream_cache_filter")]
+    pub filter_drv_closures: bool,
+
     /// Push built paths only; do not expand them to their runtime closure.
     #[arg(long)]
     pub no_closure: bool,
 
+    /// Serve the cache for substitution but never write to it (no
+    /// uploads, no manifest commits).
+    #[arg(long)]
+    pub read_only: bool,
+
     /// Nix store database to read path metadata from.
     #[arg(long, default_value = crate::pathinfo::DEFAULT_DB_PATH)]
     pub db_path: PathBuf,
+
+    /// Wait up to 60s at startup until the loaded manifest's version is at
+    /// least this (0 = don't wait). Build jobs pass the version committed
+    /// by an eval job so its drv closures are visible despite GHA cache
+    /// lookup lag.
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    pub wait_manifest_version: u64,
+}
+
+#[derive(Args, Debug)]
+pub struct MatrixArgs {
+    /// Flake installable passed to nix-eval-jobs.
+    #[arg(long, default_value = ".#checks")]
+    pub flake: String,
+
+    /// nix-eval-jobs command, split on whitespace; extra arguments may be
+    /// appended (e.g. "nix run nixpkgs#nix-eval-jobs -- --workers 4").
+    #[arg(long, default_value = "nix-eval-jobs", value_name = "CMD")]
+    pub nix_eval_jobs: String,
+
+    /// Runner mapping override: <system>=<label>[,<label>...]. Repeatable.
+    #[arg(long = "runner", value_name = "SYSTEM=LABELS")]
+    pub runners: Vec<String>,
+
+    /// Skip jobs whose system has no runner mapping instead of failing.
+    #[arg(long)]
+    pub skip_unmapped_systems: bool,
+
+    /// Prefix prepended (dot-joined) to every attr in the matrix.
+    #[arg(long, default_value = "")]
+    pub attr_prefix: String,
+
+    /// Unix socket path of the running daemon.
+    #[arg(long, default_value = DEFAULT_SOCKET)]
+    pub socket: PathBuf,
+
+    /// Maximum time to wait for the drv upload to finish, in seconds.
+    #[arg(long, value_name = "SECONDS", default_value_t = 300)]
+    pub drain_timeout: u64,
+}
+
+#[derive(Args, Debug)]
+pub struct PrefetchArgs {
+    /// Address of the running Hestia server
+    /// [default: $HESTIA_LISTEN, or 127.0.0.1:37515].
+    #[arg(long)]
+    pub listen: Option<String>,
+
+    /// Store paths to prefetch; `<drvPath>^*` installables are accepted.
+    #[arg(required = true, value_name = "STORE_PATH")]
+    pub paths: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -142,7 +208,9 @@ mod tests {
         assert_eq!(args.branch, None);
         assert_eq!(args.system, None);
         assert!(!args.upstream_cache_filter);
+        assert!(!args.filter_drv_closures);
         assert!(!args.no_closure);
+        assert!(!args.read_only);
         assert_eq!(args.upstream_cache_key_names, vec!["cache.nixos.org-1"]);
         assert_eq!(
             args.db_path,
@@ -167,7 +235,9 @@ mod tests {
             "cache.nixos.org-1",
             "--upstream-cache-key-name",
             "company-cache-1",
+            "--filter-drv-closures",
             "--no-closure",
+            "--read-only",
             "--db-path",
             "/custom/db.sqlite",
         ]);
@@ -180,7 +250,9 @@ mod tests {
         assert_eq!(args.branch.as_deref(), Some("main"));
         assert_eq!(args.system.as_deref(), Some("riscv64-linux"));
         assert!(args.upstream_cache_filter);
+        assert!(args.filter_drv_closures);
         assert!(args.no_closure);
+        assert!(args.read_only);
         assert_eq!(
             args.upstream_cache_key_names,
             vec![
@@ -204,6 +276,11 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn filtering_drv_closures_requires_the_filter_flag() {
+        assert!(Cli::try_parse_from(["hestia", "serve", "--filter-drv-closures"]).is_err());
     }
 
     #[test]

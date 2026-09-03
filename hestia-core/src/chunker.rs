@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::Poll;
 
@@ -19,14 +19,36 @@ use harmonia_file_nar::{NarByteStream, NarEvent, NarWriter};
 
 use crate::manifest::{
     ChunkHash, ChunkList, ChunkLocation, Directory, FileSystemObject, FileTree, Hash32, PackHash,
-    Regular, Symlink,
+    Regular, Rewrite, Symlink,
 };
+use crate::refnorm::RefTable;
 
 /// FastCDC parameters. Pinned: changing them changes every chunk boundary
 /// and therefore invalidates all existing chunks in the cache.
-pub const MIN_CHUNK_SIZE: u32 = 16 * 1024;
-pub const AVG_CHUNK_SIZE: u32 = 64 * 1024;
-pub const MAX_CHUNK_SIZE: u32 = 256 * 1024;
+pub const MIN_CHUNK_SIZE: u32 = 64 * 1024;
+pub const AVG_CHUNK_SIZE: u32 = 256 * 1024;
+pub const MAX_CHUNK_SIZE: u32 = 1024 * 1024;
+
+/// FastCDC min/avg/max boundaries as a value, so experiments (e.g.
+/// `examples/chunk_sweep.rs`) can chunk with non-default parameters.
+/// Production code uses [`ChunkParams::default`], which equals the pinned
+/// constants above.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkParams {
+    pub min: u32,
+    pub avg: u32,
+    pub max: u32,
+}
+
+impl Default for ChunkParams {
+    fn default() -> Self {
+        Self {
+            min: MIN_CHUNK_SIZE,
+            avg: AVG_CHUNK_SIZE,
+            max: MAX_CHUNK_SIZE,
+        }
+    }
+}
 
 /// zstd level for individual chunk compression inside packs.
 ///
@@ -65,34 +87,85 @@ pub enum Error {
          (corrupt or malicious pack data)"
     )]
     OversizedChunk,
+
+    #[error("reference restore failed: {0}")]
+    Restore(#[from] crate::refnorm::Error),
 }
 
 /// One content-defined chunk of a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chunk {
-    /// SHA-256 of the uncompressed chunk data.
+    /// BLAKE3 (truncated) of the uncompressed chunk data.
     pub hash: ChunkHash,
     /// Uncompressed chunk data (zero-copy slice of the source).
     pub data: Bytes,
 }
 
+/// Segment size for parallel chunking: FastCDC runs independently per
+/// segment, forcing a cut at each seam. A fixed constant (not core count),
+/// so chunk boundaries -- and dedup -- stay identical across machines.
+const CHUNK_SEGMENT_SIZE: usize = 16 * 1024 * 1024;
+
 /// Split file contents into content-defined chunks.
 ///
-/// Deterministic: the same input always produces the same chunk boundaries
-/// and hashes (the gear table is fixed by the FastCDC algorithm; only
-/// MIN/AVG/MAX_CHUNK_SIZE and the fastcdc crate version affect boundaries).
+/// Deterministic: boundaries depend only on the FastCDC parameters and the
+/// CHUNK_SEGMENT_SIZE seam cuts, never on core count. Multi-segment files
+/// chunk across cores so one big output is not stuck on a single core.
 pub fn chunk_data(data: &Bytes) -> Vec<Chunk> {
+    chunk_data_with(data, ChunkParams::default())
+}
+
+/// [`chunk_data`] with explicit FastCDC parameters (experiments only).
+pub fn chunk_data_with(data: &Bytes, params: ChunkParams) -> Vec<Chunk> {
     if data.is_empty() {
         return Vec::new();
     }
+    let segments = data.len().div_ceil(CHUNK_SEGMENT_SIZE);
+    if segments <= 1 {
+        return chunk_segment(data, 0, params);
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(segments);
+    if workers <= 1 {
+        return (0..segments)
+            .flat_map(|s| chunk_segment(data, s * CHUNK_SEGMENT_SIZE, params))
+            .collect();
+    }
+    let per_worker = segments.div_ceil(workers);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|w| {
+                let first = w * per_worker;
+                let last = ((w + 1) * per_worker).min(segments);
+                scope.spawn(move || {
+                    (first..last)
+                        .flat_map(|s| chunk_segment(data, s * CHUNK_SEGMENT_SIZE, params))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut out = Vec::new();
+        for handle in handles {
+            out.extend(handle.join().expect("chunking worker panicked"));
+        }
+        out
+    })
+}
+
+/// Chunk one segment starting at `offset`, with file-absolute data slices.
+fn chunk_segment(data: &Bytes, offset: usize, params: ChunkParams) -> Vec<Chunk> {
+    let end = (offset + CHUNK_SEGMENT_SIZE).min(data.len());
     fastcdc::v2020::FastCDC::new(
-        data,
-        MIN_CHUNK_SIZE as usize,
-        AVG_CHUNK_SIZE as usize,
-        MAX_CHUNK_SIZE as usize,
+        &data[offset..end],
+        params.min as usize,
+        params.avg as usize,
+        params.max as usize,
     )
     .map(|cut| {
-        let slice = data.slice(cut.offset..cut.offset + cut.length);
+        let start = offset + cut.offset;
+        let slice = data.slice(start..start + cut.length);
         Chunk {
             hash: ChunkHash::digest(&slice),
             data: slice,
@@ -147,12 +220,8 @@ impl PackBuilder {
     }
 
     /// Append an already-compressed chunk frame without recompressing it.
-    ///
-    /// Used by the write pipeline (frames freshly produced by
-    /// [`compress_chunks`]; integrity covered by the NAR-hash gate over the
-    /// uncompressed data) and by GC repack (frames Range-read from source
-    /// packs and copied byte-identically after verification via
-    /// [`extract_chunk`]). Returns whether the chunk was actually added
+    /// Used by the write pipeline and GC repack. The caller is responsible
+    /// for verifying the frame. Returns whether the chunk was added
     /// (duplicates are skipped).
     pub fn add_compressed(
         &mut self,
@@ -185,11 +254,11 @@ impl PackBuilder {
         self.buffer.len() as u64
     }
 
-    /// Finalize: the pack hash is the SHA-256 of the complete blob, which
+    /// Finalize: the pack hash is the BLAKE3 of the complete blob, which
     /// makes packs content-addressed (`pack-{hash}` cache keys).
     pub fn finish(self) -> Pack {
         Pack {
-            hash: Hash32::digest(&self.buffer),
+            hash: PackHash::digest(&self.buffer),
             data: Bytes::from(self.buffer),
             chunks: self.chunks,
         }
@@ -205,11 +274,18 @@ pub struct CompressedChunk {
     pub uncompressed_size: u32,
 }
 
-/// Compress chunks in parallel across CPU cores, preserving order.
+/// Chunks per worker below which parallel compression is not worth the
+/// thread-spawn cost. The pipeline already compresses many paths at once,
+/// so only a path large enough to fill several workers (e.g. a big binary,
+/// which is where a closure's bytes concentrate) spreads over cores.
+const CHUNKS_PER_COMPRESS_WORKER: usize = 64;
+
+/// Compress a path's chunks, preserving order.
 ///
-/// zstd is the dominant CPU cost of a drain; spreading one path's chunks
-/// over all cores shortens the producer's critical path.
-/// Blocking: call via `spawn_blocking` from async code.
+/// Small paths stay single-threaded because the pipeline already compresses
+/// many paths concurrently. Large paths span cores since inter-path
+/// concurrency alone cannot split them. Blocking: call via `spawn_blocking`
+/// from async code.
 pub fn compress_chunks(chunks: Vec<Chunk>) -> Result<Vec<CompressedChunk>, Error> {
     let compress_one = |chunk: &Chunk| -> Result<CompressedChunk, Error> {
         Ok(CompressedChunk {
@@ -221,7 +297,7 @@ pub fn compress_chunks(chunks: Vec<Chunk>) -> Result<Vec<CompressedChunk>, Error
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
-        .min(chunks.len());
+        .min(chunks.len() / CHUNKS_PER_COMPRESS_WORKER);
     if workers <= 1 {
         return chunks.iter().map(compress_one).collect();
     }
@@ -278,7 +354,7 @@ pub fn coalesce_adjacent<T>(
     runs
 }
 
-/// GHA cache key for a pack blob (`pack-<sha256 hex>`).
+/// GHA cache key for a pack blob (`pack-<blake3 hex>`).
 pub fn pack_cache_key(hash: &PackHash) -> String {
     format!("pack-{}", hash.to_hex())
 }
@@ -391,6 +467,27 @@ impl TreeBuilder {
     }
 }
 
+/// Files at or above this size are normalized on a copy-on-write mapping of
+/// the on-disk file: only pages containing a reference occurrence get
+/// copied, so a large binary no longer doubles its resident size during
+/// chunking. Below the threshold a plain copy is cheaper than open+mmap.
+const COW_NORMALIZE_THRESHOLD: u64 = 64 * 1024 * 1024;
+
+/// Normalize a file's references on a copy-on-write mapping of its on-disk
+/// contents. `None` when mapping fails or the size no longer matches the
+/// NAR walk's stat (caller falls back to the buffered path).
+fn cow_normalize(path: &Path, size: u64, refs: &RefTable) -> Option<(Bytes, Vec<Rewrite>)> {
+    let file = std::fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() != size {
+        return None;
+    }
+    // SAFETY: store paths are immutable once registered, so the mapped file
+    // is not truncated or rewritten underneath the mapping.
+    let mut map = unsafe { memmap2::MmapOptions::new().map_copy(&file).ok()? };
+    let rewrites = refs.normalize_in_place(&mut map);
+    Some((Bytes::from_owner(map), rewrites))
+}
+
 /// NAR permits arbitrary bytes in entry names and symlink targets, but the
 /// manifest stores them as UTF-8 (a representation limit); `what` names the
 /// field so the diagnostic points at the right one.
@@ -402,21 +499,47 @@ fn name_to_string(name: &[u8], what: &str) -> Result<String, Error> {
 /// Walk `path` with harmonia's NAR dumper, splitting every regular file into
 /// content-defined chunks.
 ///
+/// Reference occurrences are normalized out of each file with `refs` before
+/// chunking, so chunks stay stable when a dependency's
+/// hash changes; the position table needed to restore them is recorded in
+/// each file's [`ChunkList::rewrites`]. Pass an empty [`RefTable`] to chunk
+/// verbatim.
+///
 /// Returns the file tree (for the manifest `PathEntry`) plus the unique
 /// chunks in pack order. Identical chunks appearing in multiple files are
 /// returned once.
-pub async fn chunk_path(path: impl Into<PathBuf>) -> Result<ChunkedPath, Error> {
-    let mut events = harmonia_file_nar::dump(path.into());
+pub async fn chunk_path(path: impl Into<PathBuf>, refs: &RefTable) -> Result<ChunkedPath, Error> {
+    chunk_path_with(path, refs, ChunkParams::default()).await
+}
+
+/// [`chunk_path`] with explicit FastCDC parameters (experiments only).
+pub async fn chunk_path_with(
+    path: impl Into<PathBuf>,
+    refs: &RefTable,
+    params: ChunkParams,
+) -> Result<ChunkedPath, Error> {
+    let root: PathBuf = path.into();
+    let mut events = harmonia_file_nar::dump(root.clone());
     let mut builder = TreeBuilder::new();
     let mut chunks: Vec<Chunk> = Vec::new();
     let mut seen: BTreeSet<ChunkHash> = BTreeSet::new();
+    // On-disk directory currently being walked (for cow_normalize).
+    let mut current_dir = root.clone();
 
     while let Some(event) = events.next().await {
         match event? {
             NarEvent::StartDirectory { name } => {
-                builder.start_directory(name_to_string(&name, "entry name")?);
+                let name = name_to_string(&name, "entry name")?;
+                if !name.is_empty() {
+                    current_dir.push(&name);
+                }
+                builder.start_directory(name);
             }
             NarEvent::EndDirectory => {
+                // The root directory has no name and was never pushed.
+                if current_dir != root {
+                    current_dir.pop();
+                }
                 builder.end_directory()?;
             }
             NarEvent::Symlink { name, target } => {
@@ -430,13 +553,26 @@ pub async fn chunk_path(path: impl Into<PathBuf>) -> Result<ChunkedPath, Error> 
             NarEvent::File {
                 name,
                 executable,
-                size: _,
+                size,
                 reader,
             } => {
-                let data = reader.into_bytes();
-                let file_chunks = chunk_data(&data);
+                let entry_name = name_to_string(&name, "entry name")?;
+                // Large files with references normalize on a copy-on-write
+                // mapping; everything else uses the event reader's bytes,
+                // which normalize clones without copying when reference-free.
+                let cow = if !refs.is_empty() && size >= COW_NORMALIZE_THRESHOLD {
+                    cow_normalize(&current_dir.join(&entry_name), size, refs)
+                } else {
+                    None
+                };
+                let (normalized, rewrites) = match cow {
+                    Some(normalized) => normalized,
+                    None => refs.normalize(&reader.into_bytes()),
+                };
+                let file_chunks = chunk_data_with(&normalized, params);
                 let list = ChunkList {
                     chunks: file_chunks.iter().map(|chunk| chunk.hash).collect(),
+                    rewrites,
                 };
                 for chunk in file_chunks {
                     if seen.insert(chunk.hash) {
@@ -444,7 +580,7 @@ pub async fn chunk_path(path: impl Into<PathBuf>) -> Result<ChunkedPath, Error> 
                     }
                 }
                 builder.place(
-                    name_to_string(&name, "entry name")?,
+                    entry_name,
                     FileTree(FileSystemObject::Regular(Regular {
                         executable,
                         contents: list,
@@ -515,12 +651,6 @@ pub fn flatten_tree(tree: &FileTree<ChunkList>) -> Vec<(String, &TreeNode)> {
     out
 }
 
-// NAR replay (tree + chunk data -> NAR bytes -> hash) is the read-side
-// serialization path: the substituter rebuilds NARs from the manifest tree +
-// fetched chunks exactly like this. Using it on the write side to compute
-// nar_hash means a path's stored representation is proven to reproduce the
-// original NAR before anything is uploaded.
-
 /// Tokio `AsyncWrite` sink that hashes and counts bytes instead of storing
 /// them.
 struct HashSink {
@@ -576,23 +706,26 @@ fn collect_events(
     name: Bytes,
     node: &TreeNode,
     chunks: &BTreeMap<ChunkHash, Bytes>,
+    refs: &RefTable,
     out: &mut Vec<NarEvent<Cursor<Bytes>>>,
 ) -> Result<(), Error> {
     match node {
         FileSystemObject::Regular(regular) => {
-            // Concatenate the file's chunks. Single-chunk files (the common
-            // case) reuse the chunk's Bytes without copying.
-            let data = match regular.contents.chunks.as_slice() {
-                [] => Bytes::new(),
-                [hash] => chunks.get(hash).ok_or(Error::MissingChunk(*hash))?.clone(),
-                hashes => {
-                    let mut data = Vec::new();
-                    for hash in hashes {
-                        let chunk = chunks.get(hash).ok_or(Error::MissingChunk(*hash))?;
-                        data.extend_from_slice(chunk);
-                    }
-                    Bytes::from(data)
+            let rewrites = &regular.contents.rewrites;
+            let data = if rewrites.is_empty() {
+                // Verbatim (v1 or reference-free): reuse chunk Bytes without
+                // copying in the single-chunk common case.
+                match regular.contents.chunks.as_slice() {
+                    [] => Bytes::new(),
+                    [hash] => chunks.get(hash).ok_or(Error::MissingChunk(*hash))?.clone(),
+                    hashes => Bytes::from(concat_chunks(hashes, chunks)?),
                 }
+            } else {
+                // Normalized (v2): reference occurrences must be restored
+                // before the bytes go back into the NAR.
+                let mut data = concat_chunks(&regular.contents.chunks, chunks)?;
+                refs.restore(&mut data, rewrites)?;
+                Bytes::from(data)
             };
             out.push(NarEvent::File {
                 name,
@@ -614,6 +747,7 @@ fn collect_events(
                     Bytes::copy_from_slice(child_name.as_bytes()),
                     &child.0,
                     chunks,
+                    refs,
                     out,
                 )?;
             }
@@ -623,36 +757,43 @@ fn collect_events(
     Ok(())
 }
 
-/// NAR hash and size of a path, computed from its *stored representation*
-/// (file tree + chunk data) by replaying synthesized events through
-/// harmonia's [`NarWriter`].
-///
-/// The write pipeline compares this against the nar_hash recorded in the Nix
-/// database: equality proves the chunked representation reproduces the
-/// original NAR byte-identically, so it is safe to upload and serve.
+/// Concatenate a file's chunk data in order.
+fn concat_chunks(
+    hashes: &[ChunkHash],
+    chunks: &BTreeMap<ChunkHash, Bytes>,
+) -> Result<Vec<u8>, Error> {
+    let mut data = Vec::new();
+    for hash in hashes {
+        let chunk = chunks.get(hash).ok_or(Error::MissingChunk(*hash))?;
+        data.extend_from_slice(chunk);
+    }
+    Ok(data)
+}
+
+/// NAR hash and size computed from the stored representation (file tree +
+/// chunk data). The write pipeline compares this against the nar_hash in
+/// the Nix database: equality proves the chunked representation reproduces
+/// the original NAR before anything is uploaded.
 pub async fn nar_hash_from_chunks(
     tree: &FileTree<ChunkList>,
     chunks: &BTreeMap<ChunkHash, Bytes>,
+    refs: &RefTable,
 ) -> Result<(Hash32, u64), Error> {
     let mut sink = HashSink::new();
-    write_nar(tree, chunks, &mut sink).await?;
+    write_nar(tree, chunks, refs, &mut sink).await?;
     sink.finish()
 }
 
-/// Serialize a complete NAR from a path's *stored representation* (file
-/// tree + chunk data).
-///
-/// This is the read-side code path: the substituter rebuilds NARs from
-/// manifest trees plus fetched chunks with exactly this function. It shares
-/// the event synthesis with [`nar_hash_from_chunks`], which the write
-/// pipeline uses as its integrity gate — so the bytes served here are by
-/// construction the bytes whose hash was verified before upload.
+/// Serialize a complete NAR from the stored representation (file tree +
+/// chunk data). Shares event synthesis with [`nar_hash_from_chunks`], so
+/// the bytes served here are the bytes whose hash was verified on upload.
 pub async fn nar_from_chunks(
     tree: &FileTree<ChunkList>,
     chunks: &BTreeMap<ChunkHash, Bytes>,
+    refs: &RefTable,
 ) -> Result<Vec<u8>, Error> {
     let mut buffer: Vec<u8> = Vec::new();
-    write_nar(tree, chunks, &mut buffer).await?;
+    write_nar(tree, chunks, refs, &mut buffer).await?;
     Ok(buffer)
 }
 
@@ -661,12 +802,13 @@ pub async fn nar_from_chunks(
 async fn write_nar<W: tokio::io::AsyncWrite + Unpin>(
     tree: &FileTree<ChunkList>,
     chunks: &BTreeMap<ChunkHash, Bytes>,
+    refs: &RefTable,
     sink: &mut W,
 ) -> Result<(), Error> {
     let mut events = Vec::new();
     // The root node's name is ignored by the NAR format (only nested entries
     // carry names), so any value works here.
-    collect_events(Bytes::new(), &tree.0, chunks, &mut events)?;
+    collect_events(Bytes::new(), &tree.0, chunks, refs, &mut events)?;
 
     let mut writer = NarWriter::new(sink);
     for event in events {
@@ -676,18 +818,12 @@ async fn write_nar<W: tokio::io::AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Decompress and verify one chunk extracted from pack bytes.
+/// Decompress and verify one chunk extracted from pack bytes
+/// (`[offset, offset + compressed_size)`, one Range request).
 ///
-/// `compressed` is the byte slice at `[offset, offset + compressed_size)` of
-/// the pack blob — exactly what a Range request against the pack returns.
-/// The hash check is mandatory: the GHA cache is not trusted storage and a
-/// corrupt chunk must never be served onward.
-///
-/// Decompression is bounded at [`MAX_CHUNK_SIZE`]: no legitimate chunk can
-/// be larger (chunking splits at that bound), so anything bigger is corrupt
-/// or malicious pack data and gets rejected *before* its decompressed
-/// payload is buffered (zstd ratios above 1000:1 would otherwise let a tiny
-/// frame allocate gigabytes).
+/// The GHA cache is not trusted storage. The hash check is mandatory, and
+/// decompression is bounded at [`MAX_CHUNK_SIZE`] so a small malicious
+/// frame cannot allocate gigabytes.
 pub fn extract_chunk(compressed: &[u8], expected: &ChunkHash) -> Result<Vec<u8>, Error> {
     use std::io::Read as _;
     let mut data = Vec::new();
@@ -736,15 +872,42 @@ mod tests {
 
     #[test]
     fn chunking_is_deterministic() {
-        let data = test_data(1024 * 1024, 42);
+        let data = test_data(4 * 1024 * 1024, 42);
         let first = chunk_data(&data);
         let second = chunk_data(&data);
         assert_eq!(first, second);
         assert!(
             first.len() > 4,
-            "1 MiB should produce several chunks, got {}",
+            "4 MiB should produce several chunks, got {}",
             first.len()
         );
+    }
+
+    #[test]
+    fn multi_segment_chunking_covers_and_is_deterministic() {
+        // Spans several CHUNK_SEGMENT_SIZE segments, exercising the parallel
+        // path: chunks must stay in order, cover the input, and match a
+        // second run byte-for-byte (core count must not affect boundaries).
+        let data = test_data(CHUNK_SEGMENT_SIZE * 3 + 1234, 99);
+        let chunks = chunk_data(&data);
+        assert_eq!(chunks, chunk_data(&data));
+
+        let reassembled: Vec<u8> = chunks.iter().flat_map(|c| c.data.to_vec()).collect();
+        assert_eq!(reassembled, data.as_ref());
+
+        // Every segment seam forces a cut, so a chunk must end exactly on
+        // each interior segment boundary.
+        let mut offset = 0u64;
+        let ends: std::collections::BTreeSet<u64> = chunks
+            .iter()
+            .map(|c| {
+                offset += c.data.len() as u64;
+                offset
+            })
+            .collect();
+        for seam in 1..data.len().div_ceil(CHUNK_SEGMENT_SIZE) {
+            assert!(ends.contains(&((seam * CHUNK_SEGMENT_SIZE) as u64)));
+        }
     }
 
     #[test]
@@ -817,7 +980,7 @@ mod tests {
             assert!(builder.add(chunk).unwrap());
         }
         let pack = builder.finish();
-        assert_eq!(pack.hash, Hash32::digest(&pack.data));
+        assert_eq!(pack.hash, PackHash::digest(&pack.data));
         assert_eq!(pack.cache_key(), format!("pack-{}", pack.hash.to_hex()));
 
         // Every chunk must be recoverable from its (offset, compressed_size)
@@ -891,13 +1054,9 @@ mod tests {
 
     #[test]
     fn extract_chunk_rejects_frames_larger_than_max_chunk_size() {
-        // Pack bytes come from the GHA cache, which is not trusted storage.
-        // No legitimate chunk exceeds MAX_CHUNK_SIZE (chunk_data splits with
-        // that bound), but zstd compresses runs of zeros at ratios well above
-        // 1000:1, so a small corrupt or malicious frame can decompress to a
-        // huge payload. extract_chunk must reject such frames at the size
-        // limit instead of buffering the full decompressed payload in memory
-        // (memory amplification in the substituter and GC repack).
+        // A small corrupt or malicious frame can decompress to a huge
+        // payload. extract_chunk must reject it at the size limit instead
+        // of buffering the full payload in memory.
         let bomb_payload = vec![0u8; 64 * 1024 * 1024];
         let frame = zstd::encode_all(bomb_payload.as_slice(), 3).unwrap();
         assert!(
@@ -966,6 +1125,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn normalized_path_round_trips_and_dedups() {
+        use crate::manifest::StorePath;
+
+        // Two "builds" of the same file differing only in an embedded
+        // dependency hash: they must chunk to identical normalized chunks
+        // (dedup) yet each reassemble byte-identically to its own original
+        // NAR (correctness).
+        const DEP_A: &str = "0d71ygfwbmy1xjlbj1v027dfmy9cjm9c";
+        const DEP_B: &str = "1a2b3c4d5f6g7h8j9k0lmnpqrsvwxyz1";
+
+        async fn build(dep: &str) -> (ChunkedPath, (Hash32, u64), RefTable) {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("out");
+            std::fs::create_dir_all(&root).unwrap();
+            // Embed the dependency's store-path hash in a binary-ish blob
+            // large enough to span several chunks.
+            let mut content = test_data(400_000, 3).to_vec();
+            let marker = format!("/nix/store/{dep}-libdep.so");
+            content.splice(200_000..200_000, marker.bytes());
+            std::fs::write(root.join("prog"), &content).unwrap();
+
+            let reference: StorePath = format!("{dep}-libdep").parse().unwrap();
+            let refs = RefTable::new(std::slice::from_ref(&reference));
+            let chunked = chunk_path(&root, &refs).await.unwrap();
+            let from_disk = nar_hash_and_size(&root).await.unwrap();
+            (chunked, from_disk, refs)
+        }
+
+        let (a, disk_a, refs_a) = build(DEP_A).await;
+        let (b, disk_b, refs_b) = build(DEP_B).await;
+
+        // Correctness: each reassembles to its own original NAR.
+        assert_eq!(
+            nar_hash_from_chunks(&a.tree, &a.chunk_map(), &refs_a)
+                .await
+                .unwrap(),
+            disk_a
+        );
+        assert_eq!(
+            nar_hash_from_chunks(&b.tree, &b.chunk_map(), &refs_b)
+                .await
+                .unwrap(),
+            disk_b
+        );
+        assert_ne!(disk_a, disk_b, "the two builds are genuinely different");
+
+        // Dedup: the normalized chunk sets are identical despite the
+        // dependency hash differing.
+        let set_a: BTreeSet<ChunkHash> = a.chunks.iter().map(|c| c.hash).collect();
+        let set_b: BTreeSet<ChunkHash> = b.chunks.iter().map(|c| c.hash).collect();
+        assert_eq!(
+            set_a, set_b,
+            "reference normalization must dedup the chunks"
+        );
+    }
+
+    #[tokio::test]
     async fn nar_hash_from_chunks_matches_disk_walk() {
         // Build a small tree on disk, chunk it, then verify that replaying
         // the chunked representation produces the same NAR hash as hashing
@@ -978,11 +1194,12 @@ mod tests {
         std::fs::write(root.join("sub/large"), test_data(700_000, 11)).unwrap();
         std::os::unix::fs::symlink("small", root.join("sub/link")).unwrap();
 
-        let chunked = chunk_path(&root).await.unwrap();
+        let chunked = chunk_path(&root, &RefTable::new(&[])).await.unwrap();
         let from_disk = nar_hash_and_size(&root).await.unwrap();
-        let from_chunks = nar_hash_from_chunks(&chunked.tree, &chunked.chunk_map())
-            .await
-            .unwrap();
+        let from_chunks =
+            nar_hash_from_chunks(&chunked.tree, &chunked.chunk_map(), &RefTable::new(&[]))
+                .await
+                .unwrap();
         assert_eq!(from_chunks, from_disk);
     }
 
@@ -993,11 +1210,12 @@ mod tests {
         let file = dir.path().join("single");
         std::fs::write(&file, test_data(200_000, 12)).unwrap();
 
-        let chunked = chunk_path(&file).await.unwrap();
+        let chunked = chunk_path(&file, &RefTable::new(&[])).await.unwrap();
         let from_disk = nar_hash_and_size(&file).await.unwrap();
-        let from_chunks = nar_hash_from_chunks(&chunked.tree, &chunked.chunk_map())
-            .await
-            .unwrap();
+        let from_chunks =
+            nar_hash_from_chunks(&chunked.tree, &chunked.chunk_map(), &RefTable::new(&[]))
+                .await
+                .unwrap();
         assert_eq!(from_chunks, from_disk);
     }
 
@@ -1012,8 +1230,8 @@ mod tests {
         std::fs::write(root.join("nested/blob"), test_data(400_000, 21)).unwrap();
         std::os::unix::fs::symlink("file", root.join("link")).unwrap();
 
-        let chunked = chunk_path(&root).await.unwrap();
-        let nar = nar_from_chunks(&chunked.tree, &chunked.chunk_map())
+        let chunked = chunk_path(&root, &RefTable::new(&[])).await.unwrap();
+        let nar = nar_from_chunks(&chunked.tree, &chunked.chunk_map(), &RefTable::new(&[]))
             .await
             .unwrap();
 
@@ -1025,9 +1243,10 @@ mod tests {
         assert_eq!(nar, from_disk, "synthesized NAR must match the disk walk");
 
         // And it agrees with the hash helper used by the write pipeline.
-        let (hash, size) = nar_hash_from_chunks(&chunked.tree, &chunked.chunk_map())
-            .await
-            .unwrap();
+        let (hash, size) =
+            nar_hash_from_chunks(&chunked.tree, &chunked.chunk_map(), &RefTable::new(&[]))
+                .await
+                .unwrap();
         assert_eq!(Hash32::digest(&nar), hash);
         assert_eq!(nar.len() as u64, size);
     }
@@ -1039,12 +1258,12 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("file"), test_data(100_000, 22)).unwrap();
 
-        let chunked = chunk_path(&root).await.unwrap();
+        let chunked = chunk_path(&root, &RefTable::new(&[])).await.unwrap();
         let mut chunks = chunked.chunk_map();
         chunks.pop_first().unwrap();
 
         assert!(matches!(
-            nar_from_chunks(&chunked.tree, &chunks).await,
+            nar_from_chunks(&chunked.tree, &chunks, &RefTable::new(&[])).await,
             Err(Error::MissingChunk(_))
         ));
     }
@@ -1056,11 +1275,11 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("file"), test_data(100_000, 13)).unwrap();
 
-        let chunked = chunk_path(&root).await.unwrap();
+        let chunked = chunk_path(&root, &RefTable::new(&[])).await.unwrap();
         let mut chunks = chunked.chunk_map();
         let (missing_hash, _) = chunks.pop_first().unwrap();
 
-        let result = nar_hash_from_chunks(&chunked.tree, &chunks).await;
+        let result = nar_hash_from_chunks(&chunked.tree, &chunks, &RefTable::new(&[])).await;
         match result {
             Err(Error::MissingChunk(hash)) => assert_eq!(hash, missing_hash),
             other => panic!("expected MissingChunk error, got {other:?}"),

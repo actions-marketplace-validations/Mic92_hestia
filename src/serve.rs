@@ -34,18 +34,24 @@ use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
+/// Upper bound on `pack-*` entries the startup pack verification pages
+/// through (10 REST calls at 100 per page). The 10 GB repo quota over the
+/// 64 MiB pack target keeps real repositories well below this.
+const MAX_PACK_VERIFY_ENTRIES: u64 = 1000;
+
 use crate::cli::ServeArgs;
 use crate::gha::twirp::TwirpClient;
 use crate::pathinfo::StoreDatabase;
 use crate::pipeline::{self, AccessLog, MANIFEST_PREFIX, PipelineContext, now_unix};
 use crate::protocol::{DrainStats, Request, Response, encode_line};
-use crate::substituter::{ManifestStore, Substituter};
+use crate::substituter::{ManifestStore, Substituter, verify_packs};
 use crate::upstream::UpstreamFilter;
 
 /// How often the idle-exit timer checks for inactivity.
@@ -434,6 +440,42 @@ async fn load_published_manifest(
     }
 }
 
+/// How long `--wait-manifest-version` retries the startup manifest load
+/// before giving up, and how long it pauses between attempts.
+const MANIFEST_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+const MANIFEST_WAIT_POLL: Duration = Duration::from_secs(2);
+
+/// Retry `reload` until the served manifest's version reaches
+/// `min_version` or the timeout expires (GHA cache lookups are eventually
+/// consistent: a manifest committed by the eval job moments ago may not be
+/// visible yet when a build job's daemon starts). On timeout the daemon
+/// serves whatever it found; missing paths then surface as cache misses.
+async fn wait_for_manifest_version<Fut: Future<Output = ()>>(
+    manifest_store: &ManifestStore,
+    min_version: u64,
+    reload: impl Fn() -> Fut,
+) {
+    // tokio's clock, not std::time::Instant: respects paused time in tests.
+    let deadline = tokio::time::Instant::now() + MANIFEST_WAIT_TIMEOUT;
+    loop {
+        reload().await;
+        if manifest_store.version() >= min_version {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            eprintln!(
+                "hestia serve: manifest version {} not visible after {}s (have {}); \
+                 serving what was found",
+                min_version,
+                MANIFEST_WAIT_TIMEOUT.as_secs(),
+                manifest_store.version(),
+            );
+            return;
+        }
+        tokio::time::sleep(MANIFEST_WAIT_POLL).await;
+    }
+}
+
 /// Accept errors that do not mean the listener is dead: a queued client
 /// that disconnected before being accepted, or momentary fd/buffer
 /// exhaustion. Treating these as fatal would kill caching for the rest of
@@ -546,6 +588,10 @@ pub async fn run(args: &ServeArgs) -> ExitCode {
         .unwrap_or_else(|| "local".to_string());
     let system = args.system.clone().unwrap_or_else(pipeline::current_system);
 
+    // Explicit via --read-only, else set by the write probe spawned once
+    // the listeners are bound (below).
+    let read_only = Arc::new(AtomicBool::new(args.read_only));
+
     let store_dir = store.store_dir().clone();
     let root_key = pipeline::root_key(&branch, &system);
     let pipeline = PipelineContext {
@@ -554,12 +600,14 @@ pub async fn run(args: &ServeArgs) -> ExitCode {
         store,
         upstream,
         expand_closure: !args.no_closure,
+        filter_drv_closures: args.filter_drv_closures,
         root_key: root_key.clone(),
         run_id: std::env::var("GITHUB_RUN_ID")
             .ok()
             .filter(|id| !id.is_empty()),
         manifest_prefix: MANIFEST_PREFIX.to_string(),
         pack_target_size: pipeline::PACK_TARGET_SIZE,
+        read_only: read_only.clone(),
         // Replaced by Daemon::bind with the daemon's shared ManifestStore.
         publish: None,
     };
@@ -598,6 +646,11 @@ pub async fn run(args: &ServeArgs) -> ExitCode {
         }
     };
 
+    // Narinfo requests block until the startup manifest load (and the
+    // optional --wait-manifest-version wait) finished; otherwise an early
+    // nix build races the load and sees spurious misses.
+    let (manifest_ready_tx, manifest_ready_rx) = tokio::sync::watch::channel(false);
+
     // The substituter HTTP server shares the manifest and access log with
     // the daemon and runs until the daemon exits.
     let substituter = Substituter::new(
@@ -608,6 +661,7 @@ pub async fn run(args: &ServeArgs) -> ExitCode {
         http.clone(),
     )
     .with_activity_hook(daemon.activity_hook())
+    .with_manifest_ready(manifest_ready_rx)
     .with_manifest_reload({
         let twirp = twirp.clone();
         let http = http.clone();
@@ -637,10 +691,51 @@ pub async fn run(args: &ServeArgs) -> ExitCode {
         let twirp = twirp.clone();
         let http = http.clone();
         let manifest_store = manifest_store.clone();
+        let min_version = args.wait_manifest_version;
         tokio::spawn(async move {
-            load_published_manifest(&twirp, &http, &manifest_store).await;
+            let reload = || {
+                let twirp = twirp.clone();
+                let http = http.clone();
+                let manifest_store = manifest_store.clone();
+                async move { load_published_manifest(&twirp, &http, &manifest_store).await }
+            };
+            wait_for_manifest_version(&manifest_store, min_version, reload).await;
+            let _ = manifest_ready_tx.send(true);
+            // Only with a GITHUB_TOKEN (optional: build jobs need no
+            // permissions); without one the NAR handler's lazy negative
+            // cache still catches evictions, one failed request later.
+            if let Ok(rest) = crate::gha::rest::RestClient::from_env(http.clone()) {
+                verify_packs(&rest, &manifest_store, MAX_PACK_VERIFY_ENTRIES).await;
+            }
         })
     };
+
+    // Detect a read-only token (check_run, fork pull_request) upfront so a
+    // job never chunks a whole closure only to fail at the first
+    // reservation. Spawned like the manifest load so a stalled cache API
+    // cannot delay readiness; it resolves long before the post-step drain.
+    // An unreachable cache is inconclusive: stay writable and let the real
+    // drain surface any genuine failure.
+    if args.read_only {
+        eprintln!("hestia serve: read-only mode; nothing will be written to the cache");
+    } else {
+        let twirp = twirp.clone();
+        let read_only = read_only.clone();
+        tokio::spawn(async move {
+            match twirp.probe_writable().await {
+                Ok(false) => {
+                    read_only.store(true, Ordering::Relaxed);
+                    eprintln!(
+                        "hestia serve: the runtime token is read-only (expected for check_run \
+                         and fork pull_request events); paths built this job will not be \
+                         cached, but reads from the cache still work"
+                    );
+                }
+                Ok(true) => {}
+                Err(err) => eprintln!("hestia serve: cache write probe inconclusive: {err}"),
+            }
+        });
+    }
 
     eprintln!(
         "hestia serve: hook socket {}, substituter http://{} (root key: {root_key})",
@@ -698,6 +793,49 @@ pub async fn run(args: &ServeArgs) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::manifest::Manifest;
+
+    #[tokio::test(start_paused = true)]
+    async fn manifest_wait_retries_until_the_version_appears() {
+        let store = ManifestStore::new();
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let reload_store = store.clone();
+        let reload_attempts = attempts.clone();
+        wait_for_manifest_version(&store, 3, || {
+            let store = reload_store.clone();
+            let attempts = reload_attempts.clone();
+            async move {
+                // The version becomes visible on the third attempt.
+                if attempts.fetch_add(1, Ordering::SeqCst) + 1 >= 3 {
+                    store.set_version_if_newer(Manifest::new(), 3);
+                }
+            }
+        })
+        .await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(store.version(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn manifest_wait_gives_up_after_the_timeout() {
+        let store = ManifestStore::new();
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let reload_attempts = attempts.clone();
+        wait_for_manifest_version(&store, 5, || {
+            let attempts = reload_attempts.clone();
+            async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+        .await;
+        assert_eq!(store.version(), 0, "nothing was published");
+        let expected = 1 + MANIFEST_WAIT_TIMEOUT.as_secs() / MANIFEST_WAIT_POLL.as_secs();
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            expected,
+            "initial load + one per poll"
+        );
+    }
 
     #[test]
     fn transient_accept_errors_are_classified() {

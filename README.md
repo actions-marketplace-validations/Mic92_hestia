@@ -15,6 +15,9 @@ How it differs from [magic-nix-cache]:
   `429 Too Many Requests`.
 - A scheduled garbage-collection workflow keeps your repository inside
   GitHub's 10 GB cache quota by deleting paths no branch uses anymore.
+- A [`matrix` subaction](#build-matrix-eval-once-build-in-parallel) spreads
+  your flake's checks over parallel runners: evaluate once, build each
+  check as its own job.
 
 [magic-nix-cache]: https://github.com/DeterminateSystems/magic-nix-cache
 
@@ -27,25 +30,119 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read # optional: detect evicted cache entries upfront
     steps:
       - uses: actions/checkout@v6
       - uses: NixOS/nix-installer-action@main
-      - uses: Mic92/hestia@v1
+      - uses: Mic92/hestia@v3
       - run: nix build .#
 ```
 
 Everything built in your workflow gets cached; later runs (and PRs) pull
 from the cache instead of rebuilding.
 
-Build jobs need no extra permissions: cache uploads authenticate with the
-runner-injected `ACTIONS_RUNTIME_TOKEN`, which the `permissions:` block
-does not scope.
+Build jobs need no extra permissions for the cache itself: uploads
+authenticate with the runner-injected `ACTIONS_RUNTIME_TOKEN`, which the
+`permissions:` block does not scope. The optional `actions: read` lets
+the daemon check upfront which cached packs GitHub has evicted, so
+affected paths are rebuilt without a failed download attempt first.
 
 You will also want a daily GC workflow on the default branch to stay within
 the cache quota; copy [`.github/workflows/gc.yml`](.github/workflows/gc.yml)
 for that (its REST cache deletes are what need `actions: write`).
 
 See [Configuration](#configuration) for all action inputs.
+
+## Build matrix (eval once, build in parallel)
+
+`Mic92/hestia/matrix` turns a flake's checks into a GitHub Actions build
+matrix: one runner per check, evaluated only once. The eval job runs
+`nix-eval-jobs`, uploads each check's `.drv` closure to the cache, and
+outputs the matrix of checks that are not cached yet. Each build job then
+fetches its derivation from the cache and builds it by store path — no
+per-job evaluation, no flake changes, and no job at all for checks whose
+results are already cached.
+
+```yaml
+jobs:
+  eval:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      any-jobs: ${{ steps.matrix.outputs.any-jobs }}
+      manifest-version: ${{ steps.matrix.outputs.manifest-version }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: NixOS/nix-installer-action@main
+      - uses: Mic92/hestia@v3
+      - id: matrix
+        uses: Mic92/hestia/matrix@v3
+        with:
+          flake: ".#checks"                        # default
+          nix-eval-jobs: "nix run nixpkgs#nix-eval-jobs --"
+          # runner-map: |
+          #   x86_64-linux=ubuntu-24.04
+          #   aarch64-darwin=macos-14,self-hosted
+
+  build:
+    needs: eval
+    if: needs.eval.outputs.any-jobs == 'true'
+    name: ${{ matrix.name }} (${{ matrix.system }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.eval.outputs.matrix) }}
+    steps:
+      - uses: NixOS/nix-installer-action@main
+      - uses: Mic92/hestia@v3
+        with:
+          wait-manifest-version: ${{ needs.eval.outputs.manifest-version }}
+      - name: Prefetch drv closure
+        run: "$HESTIA_BIN" prefetch ${{ matrix.installables }}
+      - run: nix build -L ${{ matrix.installables }}
+```
+
+Jobs can steer the matrix from their `meta` attributes (read via
+`nix-eval-jobs --meta`, no flake plumbing needed):
+
+```nix
+checks.x86_64-linux.mycheck = pkgs.hello.overrideAttrs (old: {
+  meta = (old.meta or { }) // {
+    hestia.group = "small-checks";        # share one runner with the group
+    hestia.os = [ "self-hosted" "big" ];  # override the runner labels
+  };
+});
+```
+
+The prefetch step prepares any references omitted by the upstream filter,
+then pulls the Hestia-backed part of the drv closure with one request
+(`GET /closure/<hash>[,<hash>]` streams it in `nix-store --export` format,
+references first; unknown roots return 404). This keeps the Hestia-backed paths
+from being substituted one narinfo+NAR round trip at a time.
+Importing unsigned paths requires the calling user to be a Nix trusted user,
+which the default GitHub runner setup already is.
+
+Notes:
+
+* Build jobs substitute the derivation and its inputs (drvs and sources)
+  from the cache. Dependency *outputs* are not part of that closure; they
+  come from the normal cache flow (earlier builds or upstream
+  substituters), so shared uncached dependencies are rebuilt by every
+  matrix job that needs them.
+* With closure expansion enabled, registered derivation closures bypass
+  `upstream-cache-filter` so `/closure` exports remain importable into a
+  fresh store. Their inputs, including upstream-signed sources, therefore
+  count against the cache quota.
+* To filter these closures, enable `upstream-cache-filter` in both jobs and
+  `filter-drv-closures` in the eval job, then use `hestia prefetch` in build
+  jobs. Direct `/closure` imports cannot prepare omitted references, and
+  existing entries remain until no cached drv references them.
+* Each matrix row also carries `attr`, so `nix build .#${{ matrix.attr }}`
+  works as a per-job-eval fallback.
+* GitHub limits a matrix to 256 jobs and a step output to 1 MB.
+
+Template repository with this workflow:
+[Mic92/hestia-drv-test](https://github.com/Mic92/hestia-drv-test).
 
 ## Comparison
 
@@ -78,9 +175,11 @@ To Nix, the daemon looks like a regular binary cache: Nix asks it for paths
 before building them and reports every path it does build. At the end of
 the job, new build results and their runtime dependencies (the full closure,
 nixpkgs packages included) are split into content-defined chunks, packed
-into a few large blobs, and uploaded. Chunks that are already in the cache
-are never uploaded again, and every download is hash-verified before Nix
-gets to see it. The worst thing corrupt or evicted cache data can cause is a
+into a few large blobs, and uploaded. Embedded dependency hashes are
+normalized out before chunking so a chunk stays identical when only a
+reference's hash changed, and restored losslessly on the way back out.
+Chunks that are already in the cache are never uploaded again, and every
+download is hash-verified before Nix gets to see it. The worst thing corrupt or evicted cache data can cause is a
 rebuild, never wrong build inputs.
 
 ### Roots
@@ -119,14 +218,61 @@ All inputs are optional; the defaults work for the quick start above.
 | `drain-timeout` | `300` | Seconds the post-job step waits for the final upload. |
 | `upstream-cache-filter` | `false` | Skip paths signed by an upstream cache instead of caching them (saves quota for big closures). |
 | `upstream-cache-key-names` | `cache.nixos.org-1` | Space-separated key names treated as upstream caches by the filter. |
+| `filter-drv-closures` | `false` | Apply the upstream filter to registered derivation closures; requires `upstream-cache-filter`. Use `hestia prefetch` for bulk closure fetching. |
+| `read-only` | `false` | Substitute from the cache but never write to it (no post-build-hook, no drain). |
 | `no-closure` | `false` | Cache built paths only, without their runtime closure. |
 
 The GC workflow takes one input: `dry-run` (plan only, delete nothing); see
 [`.github/workflows/gc.yml`](.github/workflows/gc.yml).
 
+The `matrix` subaction has its own inputs (`flake`, `nix-eval-jobs`,
+`runner-map`, `attr-prefix`, `skip-unmapped-systems`); see
+[`matrix/action.yml`](matrix/action.yml).
+
 Running the `hestia` binary yourself instead of using the action? See the
 [CLI reference](docs/cli.md). How it all works under the hood:
 [architecture](docs/architecture.md).
+
+## Eval once, build by drv path
+
+With `nix-eval-jobs` you can evaluate once and fan the results out into a
+matrix of build jobs that build the `.drv` paths directly, skipping a
+second evaluation. Derivations written during evaluation never trigger the
+post-build-hook, so the eval job has to register them explicitly with
+`hestia hook` (the action exports `HESTIA_BIN` and `HESTIA_SOCKET` for
+this):
+
+```yaml
+jobs:
+  eval:
+    runs-on: ubuntu-latest
+    outputs:
+      jobs: ${{ steps.eval.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: NixOS/nix-installer-action@main
+      - uses: Mic92/hestia@v1
+      - id: eval
+        run: |
+          nix run nixpkgs#nix-eval-jobs -- --flake .#hydraJobs > jobs.json
+          jq -r '.drvPath' jobs.json | xargs "$HESTIA_BIN" hook --socket "$HESTIA_SOCKET"
+          echo "jobs=$(jq -sc . jobs.json)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: eval
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        job: ${{ fromJSON(needs.eval.outputs.jobs) }}
+    steps:
+      - uses: NixOS/nix-installer-action@main
+      - uses: Mic92/hestia@v1
+      - run: nix build "${{ matrix.job.drvPath }}^*"
+```
+
+The drain at the end of the eval job uploads the drvs together with their
+input closure (input drvs and sources), so the build jobs substitute them
+from the cache.
 
 ## Security
 
@@ -156,9 +302,9 @@ when the branch is deleted. In practice this means:
 
 ### What hestia itself enforces
 
-Pack blobs are content-addressed (SHA-256-named, hash-verified on every
-read), and NARs are verified against the manifest's NAR hash before being
-served. Anything that doesn't check out is treated as a cache miss and gets
+Pack blobs are content-addressed (BLAKE3-named, hash-verified on every
+read), and NARs are verified against the manifest's SHA-256 NAR hash
+before being served. Anything that doesn't check out is treated as a cache miss and gets
 rebuilt.
 
 ## Limitations

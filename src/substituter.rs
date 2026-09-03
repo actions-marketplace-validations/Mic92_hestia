@@ -1,6 +1,6 @@
 //! The substituter: Nix binary cache protocol served from the manifest.
 //!
-//! Three routes (axum), mounted into `hestia serve`:
+//! Routes (axum), mounted into `hestia serve`:
 //!
 //! * `GET /nix-cache-info` — store dir, mass-query flag, priority.
 //! * `GET /{hash}.narinfo` — manifest lookup; a hit is recorded in the
@@ -13,6 +13,12 @@
 //!   failure (evicted pack, missing chunk, hash mismatch) turns into a 404
 //!   so Nix falls through to the next substituter — never partial or
 //!   corrupt data.
+//! * `GET /closure/{hashes}` — the closure of the given path hashes
+//!   (comma-separated), restricted to manifest members, streamed in
+//!   `nix-store --export` format for a one-request prefetch via
+//!   `nix-store --import`.
+//! * `GET /closure/{hashes}/external-references` — references required by
+//!   that export but omitted from the manifest, one store path per line.
 //!
 //! A semaphore caps concurrent pack reads so parallel narinfo queries
 //! from Nix (`WantMassQuery: 1`) do not flood the GHA cache API.
@@ -38,15 +44,15 @@ use harmonia_store_nar_info::{build_narinfo, format_narinfo_txt};
 use harmonia_store_path::StoreDir;
 use harmonia_store_path_info::{NarHash, UnkeyedValidPathInfo, ValidPathInfo};
 
-use crate::chunker::{
-    self, coalesce_adjacent, extract_chunk, flatten_tree, nar_from_chunks, pack_cache_key,
-};
+use crate::chunker::{self, extract_chunk, flatten_tree, nar_from_chunks, pack_cache_key};
+use crate::gha::rest::RestClient;
 use crate::gha::twirp::{DownloadUrl, TwirpClient};
 use crate::gha::{Error as GhaError, blob};
 use crate::manifest::{
     ChunkHash, ChunkLocation, FileSystemObject, Hash32, Manifest, PackHash, PathEntry, PathHash,
 };
 use crate::pipeline::AccessLog;
+use crate::refnorm::RefTable;
 
 /// Priority advertised in /nix-cache-info. Lower wins: 30 puts hestia ahead
 /// of cache.nixos.org (40), so Nix asks the local cache first and only falls
@@ -62,6 +68,19 @@ const PACK_URL_TTL: Duration = Duration::from_secs(10 * 60);
 /// Oldest chunks are dropped first.
 const CHUNK_CACHE_BUDGET: usize = 256 * 1024 * 1024;
 
+/// Chunks of one pack whose gap is at most this are fetched in one Range
+/// read: dedup and generational scatter punch small holes into otherwise
+/// contiguous chunk runs, and re-downloading the hole is far cheaper than
+/// another ~66 ms round trip.
+const PACK_FETCH_GAP_BYTES: u64 = 128 * 1024;
+
+/// Every Range read is extended to at least this many bytes (clamped to
+/// the last known chunk of the pack) and all chunks inside the region go into the
+/// chunk cache. Packs are written in drain order, so the neighbours of a
+/// requested chunk are what nix asks for next; read-ahead turns thousands
+/// of per-path round trips into a few large reads.
+const PACK_READ_AHEAD_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Maximum number of pack reads in flight across all NAR requests. A pack
 /// read is the unit of GHA cache API traffic (one Twirp URL lookup plus
 /// Azure Range requests), so this bounds the total API concurrency no
@@ -73,6 +92,16 @@ const MAX_CONCURRENT_PACK_FETCHES: usize = 8;
 /// and returns 404.
 const TRANSIENT_READ_RETRIES: u32 = 2;
 
+/// One pack's chunk locations sorted by offset. Lets the fetcher answer
+/// "which chunks live in this byte range" (read-ahead) with a range scan;
+/// the manifest itself only indexes chunks by hash.
+struct PackChunkIndex {
+    /// End of the last known chunk; reads are never extended past it.
+    end: u64,
+    /// (offset, compressed size, hash), sorted by offset.
+    chunks: Vec<(u64, u32, ChunkHash)>,
+}
+
 /// One manifest version plus the indexes the substituter needs.
 #[derive(Default)]
 struct ManifestView {
@@ -80,22 +109,73 @@ struct ManifestView {
     /// NAR hash → manifest path key, for `/nar/{narhash}.nar` requests that
     /// arrive without the `?hash=` parameter.
     by_nar_hash: BTreeMap<Hash32, PathHash>,
+    /// Per-pack chunk layout, for read-ahead.
+    pack_index: HashMap<PackHash, Arc<PackChunkIndex>>,
     /// SaveMutable index this manifest was loaded from / committed as
     /// (0 = unknown or no manifest yet).
     version: u64,
+    /// Packs observed to be evicted from the cache. Affected paths 404
+    /// already at narinfo time. Lives inside the view so every manifest
+    /// replacement starts from an empty set.
+    missing_packs: Mutex<BTreeSet<PackHash>>,
 }
 
 impl ManifestView {
+    fn mark_pack_missing(&self, pack: PackHash) {
+        self.missing_packs
+            .lock()
+            .expect("missing pack set poisoned")
+            .insert(pack);
+    }
+
+    /// Whether no chunk of `entry` lives in a known-missing pack. The
+    /// chunk walk only runs after an eviction was actually observed.
+    fn entry_available(&self, entry: &PathEntry) -> bool {
+        let missing = self
+            .missing_packs
+            .lock()
+            .expect("missing pack set poisoned");
+        if missing.is_empty() {
+            return true;
+        }
+        entry_chunks(entry).iter().all(|chunk| {
+            self.manifest
+                .chunks
+                .get(chunk)
+                .is_none_or(|location| !missing.contains(&location.pack))
+        })
+    }
+
     fn new(manifest: Manifest, version: u64) -> Self {
         let by_nar_hash = manifest
             .paths
             .iter()
             .map(|(path_hash, entry)| (entry.nar_hash, *path_hash))
             .collect();
+        let mut by_pack: HashMap<PackHash, Vec<(u64, u32, ChunkHash)>> = HashMap::new();
+        for (hash, location) in &manifest.chunks {
+            by_pack.entry(location.pack).or_default().push((
+                location.offset,
+                location.compressed_size,
+                *hash,
+            ));
+        }
+        let pack_index = by_pack
+            .into_iter()
+            .map(|(pack, mut chunks)| {
+                chunks.sort_unstable_by_key(|(offset, ..)| *offset);
+                let end = chunks
+                    .last()
+                    .map_or(0, |(offset, size, _)| offset + u64::from(*size));
+                (pack, Arc::new(PackChunkIndex { end, chunks }))
+            })
+            .collect();
         Self {
             manifest,
             by_nar_hash,
+            pack_index,
             version,
+            missing_packs: Mutex::new(BTreeSet::new()),
         }
     }
 }
@@ -147,6 +227,11 @@ impl ManifestStore {
 
     fn view(&self) -> Arc<ManifestView> {
         Arc::clone(&self.inner.read().expect("manifest lock poisoned"))
+    }
+
+    /// SaveMutable version of the served manifest (0 = none loaded yet).
+    pub fn version(&self) -> u64 {
+        self.view().version
     }
 
     /// Number of paths currently servable.
@@ -313,13 +398,9 @@ impl ChunkFetcher {
     }
 
     /// Fetch all chunks of `entry`, using cached chunks where possible.
-    ///
-    /// Missing chunks are grouped by pack; adjacent chunks within a pack are
-    /// coalesced into single Range requests; packs are fetched in parallel.
-    /// Every chunk is hash-verified during extraction.
     async fn fetch_path_chunks(
         &self,
-        manifest: &Manifest,
+        view: &ManifestView,
         path: PathHash,
         entry: &PathEntry,
     ) -> Result<BTreeMap<ChunkHash, Bytes>, FetchError> {
@@ -327,17 +408,20 @@ impl ChunkFetcher {
         // path do the work once.
         let lock = self.path_lock(path);
         let _guard = lock.lock().await;
+        self.fetch_chunks(view, entry_chunks(entry)).await
+    }
 
-        // All chunks the path's tree references (deduplicated).
-        let needed: BTreeSet<ChunkHash> = flatten_tree(&entry.tree)
-            .into_iter()
-            .filter_map(|(_, node)| match node {
-                FileSystemObject::Regular(regular) => Some(regular.contents.chunks.clone()),
-                _ => None,
-            })
-            .flatten()
-            .collect();
-
+    /// Fetch a set of chunks, using cached chunks where possible.
+    ///
+    /// Missing chunks are grouped by pack; nearby chunks within a pack are
+    /// coalesced into single Range requests (with read-ahead, see
+    /// [`PACK_READ_AHEAD_BYTES`]); packs are fetched in parallel. Every
+    /// chunk is hash-verified during extraction.
+    async fn fetch_chunks(
+        &self,
+        view: &ManifestView,
+        needed: BTreeSet<ChunkHash>,
+    ) -> Result<BTreeMap<ChunkHash, Bytes>, FetchError> {
         let mut result: BTreeMap<ChunkHash, Bytes> = BTreeMap::new();
         let mut missing: BTreeMap<PackHash, Vec<(ChunkHash, ChunkLocation)>> = BTreeMap::new();
         {
@@ -347,7 +431,8 @@ impl ChunkFetcher {
                     result.insert(chunk, data);
                     continue;
                 }
-                let location = manifest
+                let location = view
+                    .manifest
                     .chunks
                     .get(&chunk)
                     .ok_or(FetchError::UnknownChunk(chunk))?;
@@ -361,13 +446,19 @@ impl ChunkFetcher {
         // Fetch packs in parallel; each fetch holds one global permit
         // while it talks to the GHA cache API. The semaphore is never
         // closed, so acquire only fails after close.
-        let fetches = missing.into_iter().map(|(pack, chunks)| async move {
-            let _permit = self
-                .fetch_semaphore
-                .acquire()
-                .await
-                .expect("fetch semaphore closed");
-            self.fetch_from_pack(pack, chunks).await
+        let fetches = missing.into_iter().map(|(pack, chunks)| {
+            // Present by construction: the index covers every pack the
+            // manifest's chunk table mentions, and the locations above came
+            // from that table.
+            let index = Arc::clone(&view.pack_index[&pack]);
+            async move {
+                let _permit = self
+                    .fetch_semaphore
+                    .acquire()
+                    .await
+                    .expect("fetch semaphore closed");
+                self.fetch_from_pack(pack, chunks, index).await
+            }
         });
         for fetched in futures_util::future::try_join_all(fetches).await? {
             let mut cache = self.chunk_cache.lock().expect("chunk cache poisoned");
@@ -381,38 +472,50 @@ impl ChunkFetcher {
     }
 
     /// Fetch a set of chunks from one pack with as few Range requests as
-    /// possible (adjacent chunks share a request).
+    /// possible (gap coalescing plus read-ahead, see [`plan_pack_reads`]).
+    ///
+    /// Returns the requested chunks plus every other manifest chunk that
+    /// happened to fall inside the fetched regions (read-ahead); the caller
+    /// caches all of them.
     async fn fetch_from_pack(
         &self,
         pack: PackHash,
         mut chunks: Vec<(ChunkHash, ChunkLocation)>,
+        index: Arc<PackChunkIndex>,
     ) -> Result<Vec<(ChunkHash, Bytes)>, FetchError> {
         chunks.sort_by_key(|(_, location)| location.offset);
+        let chunk_count = chunks.len();
+        let spans: Vec<(u64, u32)> = chunks
+            .iter()
+            .map(|(_, location)| (location.offset, location.compressed_size))
+            .collect();
+        let ranges = plan_pack_reads(&spans, index.end);
 
-        // Coalesce adjacent chunks into runs.
-        let runs = coalesce_adjacent(chunks, |(_, location)| {
-            (location.offset, location.compressed_size)
-        });
-
+        let started = Instant::now();
+        let range_count = ranges.len();
+        let mut range_bytes = 0u64;
         let mut fetched = Vec::new();
-        for run in runs {
-            let start = run[0].1.offset;
-            let last = &run[run.len() - 1].1;
-            let end = last.offset + u64::from(last.compressed_size);
-            let data = self.read_pack_range(pack, start..end).await?;
+        for range in ranges {
+            let start = range.start;
+            range_bytes += range.end - range.start;
+            // Everything inside the fetched region gets extracted and
+            // cached: the requested chunks by construction, plus their
+            // neighbours pulled in by read-ahead.
+            let in_range: Vec<(u64, u32, ChunkHash)> = chunks_in_range(&index, &range).collect();
+            let data = self.read_pack_range(pack, range).await?;
 
             // Decompression + hash verification are CPU-bound: off the
             // runtime workers, like the write pipeline's compression
             // stages, so concurrent fetches cannot starve the hook socket.
             let extracted = tokio::task::spawn_blocking(move || {
-                let mut extracted = Vec::with_capacity(run.len());
-                for (hash, location) in run {
-                    let from = (location.offset - start) as usize;
-                    let to = from + location.compressed_size as usize;
+                let mut extracted = Vec::with_capacity(in_range.len());
+                for (offset, size, hash) in in_range {
+                    let from = (offset - start) as usize;
+                    let to = from + size as usize;
                     // In bounds by construction: blob::get errors unless
-                    // the ranged response is exactly end - start bytes,
-                    // and coalesce_adjacent only groups chunks that tile
-                    // [start, end) contiguously. extract_chunk verifies
+                    // the ranged response is exactly range.end - range.start
+                    // bytes, and plan_pack_reads/chunks_in_range only select
+                    // chunks fully inside the range. extract_chunk verifies
                     // the SHA-256 of the decompressed data; corrupt or
                     // truncated cache contents cannot pass.
                     let chunk = extract_chunk(&data[from..to], &hash)?;
@@ -424,7 +527,113 @@ impl ChunkFetcher {
             .expect("chunk extraction task panicked")?;
             fetched.extend(extracted);
         }
+        // One line per pack fetch (= per burst of GHA cache traffic): shows
+        // whether chunks coalesce into few large Range reads or degrade
+        // into many small ones. A busy job produces hundreds of these, so
+        // they only appear when the workflow is re-run with debug logging
+        // (RUNNER_DEBUG=1).
+        if std::env::var_os("RUNNER_DEBUG").is_some_and(|value| value == "1") {
+            eprintln!(
+                "hestia substituter: pack {}: {chunk_count} chunks requested, {} extracted \
+                 in {range_count} range reads ({}, {:.1}s)",
+                pack_cache_key(&pack),
+                fetched.len(),
+                crate::drain::human_bytes(range_bytes),
+                started.elapsed().as_secs_f64(),
+            );
+        }
         Ok(fetched)
+    }
+}
+
+/// Plan the Range reads for one pack: coalesce chunk spans whose gap is at
+/// most [`PACK_FETCH_GAP_BYTES`], extend each read to at least
+/// [`PACK_READ_AHEAD_BYTES`] (clamped to `pack_end`), and merge reads that
+/// the extension made overlap. `spans` are `(offset, size)`, sorted by
+/// offset.
+fn plan_pack_reads(spans: &[(u64, u32)], pack_end: u64) -> Vec<std::ops::Range<u64>> {
+    let mut runs: Vec<std::ops::Range<u64>> = Vec::new();
+    for &(offset, size) in spans {
+        // Checked: offsets come from the manifest; a corrupt value near
+        // u64::MAX must not panic.
+        let end = offset.saturating_add(u64::from(size));
+        match runs.last_mut() {
+            Some(run) if offset <= run.end.saturating_add(PACK_FETCH_GAP_BYTES) => {
+                run.end = run.end.max(end);
+            }
+            _ => runs.push(offset..end),
+        }
+    }
+    let mut reads: Vec<std::ops::Range<u64>> = Vec::new();
+    for run in runs {
+        let read_ahead = run
+            .start
+            .saturating_add(PACK_READ_AHEAD_BYTES)
+            .min(pack_end);
+        let end = run.end.max(read_ahead);
+        match reads.last_mut() {
+            Some(read) if run.start <= read.end => read.end = read.end.max(end),
+            _ => reads.push(run.start..end),
+        }
+    }
+    reads
+}
+
+/// All chunks of a pack that lie fully inside `range`, as
+/// `(offset, size, hash)`.
+fn chunks_in_range<'a>(
+    index: &'a PackChunkIndex,
+    range: &'a std::ops::Range<u64>,
+) -> impl Iterator<Item = (u64, u32, ChunkHash)> + 'a {
+    let start = index
+        .chunks
+        .partition_point(|(offset, ..)| *offset < range.start);
+    index.chunks[start..]
+        .iter()
+        .take_while(move |(offset, ..)| *offset < range.end)
+        .filter(move |(offset, size, _)| offset + u64::from(*size) <= range.end)
+        .copied()
+}
+
+/// Mark manifest packs missing from one REST listing of `pack-*` entries
+/// as evicted. Bails out above `max_entries`: a partial listing can prove
+/// presence but never absence. Errors are logged, not fatal: the NAR
+/// handler's lazy negative cache remains the backstop.
+pub async fn verify_packs(rest: &RestClient, store: &ManifestStore, max_entries: u64) {
+    // One view for the whole comparison: marks must land on the same
+    // manifest generation the listing was compared against.
+    let view = store.view();
+    if view.pack_index.is_empty() {
+        return;
+    }
+    let listed = match rest.list_caches_bounded("pack-", max_entries).await {
+        Ok(Some(entries)) => entries,
+        Ok(None) => {
+            eprintln!(
+                "hestia substituter: more than {max_entries} pack entries in the cache; \
+                 skipping upfront pack verification"
+            );
+            return;
+        }
+        Err(err) => {
+            eprintln!("hestia substituter: upfront pack verification failed: {err}");
+            return;
+        }
+    };
+    let present: BTreeSet<&str> = listed.iter().map(|entry| entry.key.as_str()).collect();
+    let mut evicted = 0usize;
+    for pack in view.pack_index.keys() {
+        if !present.contains(pack_cache_key(pack).as_str()) {
+            view.mark_pack_missing(*pack);
+            evicted += 1;
+        }
+    }
+    if evicted > 0 {
+        eprintln!(
+            "hestia substituter: {evicted} of {} packs the manifest references were \
+             evicted from the cache; their paths will be rebuilt or fetched upstream",
+            view.pack_index.len()
+        );
     }
 }
 
@@ -444,6 +653,11 @@ pub type ManifestReload =
 /// idle clock once at request start.
 pub type ActivityHook = Arc<dyn Fn() -> Box<dyn Send> + Send + Sync>;
 
+/// Signals that the startup manifest load (including a
+/// `--wait-manifest-version` wait) has finished. Narinfo requests block on
+/// it so an early `nix build` cannot race the load and see spurious misses.
+pub type ManifestReady = tokio::sync::watch::Receiver<bool>;
+
 /// The substituter's shared state and configuration.
 pub struct Substituter {
     store_dir: StoreDir,
@@ -452,6 +666,7 @@ pub struct Substituter {
     fetcher: ChunkFetcher,
     activity_hook: Option<ActivityHook>,
     manifest_reload: Option<ManifestReload>,
+    manifest_ready: Option<ManifestReady>,
 }
 
 impl Substituter {
@@ -469,6 +684,7 @@ impl Substituter {
             fetcher: ChunkFetcher::new(twirp, http),
             activity_hook: None,
             manifest_reload: None,
+            manifest_ready: None,
         }
     }
 
@@ -484,6 +700,22 @@ impl Substituter {
         self
     }
 
+    /// Install a startup-load gate (see [`ManifestReady`]).
+    pub fn with_manifest_ready(mut self, ready: ManifestReady) -> Self {
+        self.manifest_ready = Some(ready);
+        self
+    }
+
+    /// Block until the startup manifest load finished (no-op without a
+    /// gate, or once it fired).
+    async fn manifest_ready(&self) {
+        if let Some(ready) = &self.manifest_ready {
+            // Only fails if the sender is dropped without sending; serve
+            // treats that as "nothing to wait for".
+            let _ = ready.clone().wait_for(|ready| *ready).await;
+        }
+    }
+
     /// Build the axum router serving the binary cache protocol.
     pub fn into_router(self) -> Router {
         let state = Arc::new(self);
@@ -491,6 +723,11 @@ impl Substituter {
             .route("/nix-cache-info", get(nix_cache_info))
             .route("/{file}", get(narinfo))
             .route("/nar/{file}", get(nar))
+            .route("/closure/{hashes}", get(closure))
+            .route(
+                "/closure/{hashes}/external-references",
+                get(closure_external_references),
+            )
             .with_state(state)
     }
 
@@ -550,6 +787,7 @@ fn narinfo_for_entry(store_dir: &StoreDir, entry: &PathEntry, hash: &str) -> Vec
 
 async fn narinfo(State(state): State<Arc<Substituter>>, Path(file): Path<String>) -> Response {
     let _activity = state.touch();
+    state.manifest_ready().await;
     let Some(hash_str) = file.strip_suffix(".narinfo") else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -562,6 +800,13 @@ async fn narinfo(State(state): State<Arc<Substituter>>, Path(file): Path<String>
         // Miss: Nix falls through to the next substituter.
         return StatusCode::NOT_FOUND.into_response();
     };
+
+    // A needed pack is evicted: miss, so Nix falls through instead of
+    // attempting a doomed copy. No access recorded: an unservable path
+    // must not join the GC root.
+    if !view.entry_available(entry) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
 
     // A narinfo hit is the liveness signal: the accessed path joins this
     // run's GC root at the next drain.
@@ -636,7 +881,7 @@ async fn nar(
     let chunks = loop {
         match state
             .fetcher
-            .fetch_path_chunks(&manifest_view.manifest, path_hash, &entry)
+            .fetch_path_chunks(&manifest_view, path_hash, &entry)
             .await
         {
             Ok(chunks) => break chunks,
@@ -655,41 +900,17 @@ async fn nar(
                 }
             }
             Err(err) => {
+                // Later narinfos for paths in this pack miss upfront.
+                if let FetchError::PackUnavailable(pack) = err {
+                    manifest_view.mark_pack_missing(pack);
+                }
                 eprintln!("hestia substituter: cannot serve NAR for {path_hash}: {err}");
                 return StatusCode::NOT_FOUND.into_response();
             }
         }
     };
 
-    // NAR assembly and the full-NAR hash are CPU-bound and run as single
-    // non-yielding polls (the Vec sink never pends), so they go off the
-    // runtime workers: with many NAR requests assembling at once, a
-    // multi-hundred-MiB path would otherwise pin every worker thread and
-    // starve the hook socket (whose client times out and silently drops
-    // path registrations).
-    let tree = entry.tree.clone();
-    let nar_size = entry.nar_size;
-    let expected_hash = entry.nar_hash;
-    let nar = tokio::task::spawn_blocking(move || {
-        use futures_util::FutureExt as _;
-        let nar = nar_from_chunks(&tree, &chunks)
-            .now_or_never()
-            .expect("NAR synthesis into a Vec sink never pends")
-            .map_err(|err| format!("NAR synthesis failed: {err}"))?;
-        // Final integrity gate: the response must hash to exactly the NAR
-        // hash the manifest (and the narinfo we served) promised.
-        if nar.len() as u64 != nar_size || Hash32::digest(&nar) != expected_hash {
-            return Err(
-                "synthesized NAR does not match its recorded hash/size; refusing to serve \
-                 corrupt data"
-                    .to_string(),
-            );
-        }
-        Ok(nar)
-    })
-    .await
-    .expect("NAR synthesis task panicked");
-    let nar = match nar {
+    let nar = match assemble_verified_nar(&entry, Arc::new(chunks)).await {
         Ok(nar) => nar,
         Err(err) => {
             eprintln!("hestia substituter: cannot serve NAR for {path_hash}: {err}");
@@ -701,6 +922,284 @@ async fn nar(
     // fully assembled and verified before responding, the length is always
     // exact (= nar_size, asserted above).
     ([(header::CONTENT_TYPE, "application/x-nix-nar")], nar).into_response()
+}
+
+/// All chunks referenced by an entry's file tree (deduplicated).
+fn entry_chunks(entry: &PathEntry) -> BTreeSet<ChunkHash> {
+    flatten_tree(&entry.tree)
+        .into_iter()
+        .filter_map(|(_, node)| match node {
+            FileSystemObject::Regular(regular) => Some(regular.contents.chunks.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// Assemble the full NAR of `entry` from its fetched chunks and verify it
+/// against the recorded hash/size.
+///
+/// CPU-bound and a single non-yielding poll (the Vec sink never pends), so
+/// it runs off the runtime workers: with many NARs assembling at once, a
+/// multi-hundred-MiB path would otherwise pin every worker thread and
+/// starve the hook socket.
+async fn assemble_verified_nar(
+    entry: &PathEntry,
+    chunks: Arc<BTreeMap<ChunkHash, Bytes>>,
+) -> Result<Vec<u8>, String> {
+    let tree = entry.tree.clone();
+    let nar_size = entry.nar_size;
+    let expected_hash = entry.nar_hash;
+    // Reference occurrences normalized out on the write side (dedup v2) are
+    // restored from the path's own references; v1 entries carry no rewrites,
+    // so the table is unused for them.
+    let refs = RefTable::new(&entry.references);
+    tokio::task::spawn_blocking(move || {
+        use futures_util::FutureExt as _;
+        let nar = nar_from_chunks(&tree, &chunks, &refs)
+            .now_or_never()
+            .expect("NAR synthesis into a Vec sink never pends")
+            .map_err(|err| format!("NAR synthesis failed: {err}"))?;
+        // Final integrity gate: the served bytes must hash to exactly the
+        // NAR hash the manifest (and the narinfo we served) promised.
+        if nar.len() as u64 != nar_size || Hash32::digest(&nar) != expected_hash {
+            return Err(
+                "synthesized NAR does not match its recorded hash/size; refusing to serve \
+                 corrupt data"
+                    .to_string(),
+            );
+        }
+        Ok(nar)
+    })
+    .await
+    .expect("NAR synthesis task panicked")
+}
+
+// ---------------------------------------------------------------------------
+// Closure export (prefetch)
+// ---------------------------------------------------------------------------
+
+/// Magic marker between the NAR and the metadata of one exported path
+/// (nix's `exportMagic`).
+const EXPORT_MAGIC: u64 = 0x4558494e;
+
+/// NAR-byte budget of one closure-export window (one chunk-fetch batch).
+/// Large batches turn thousands of latency-bound Range reads into a few
+/// big ones; sizing by bytes (not path count) bounds peak memory (frames
+/// plus chunks, times the stream lookahead of 2) no matter how the closure
+/// splits into tiny and huge paths.
+const CLOSURE_EXPORT_WINDOW_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Split a closure into windows of roughly [`CLOSURE_EXPORT_WINDOW_BYTES`]
+/// of NAR data, keeping the closure order (a path bigger than the budget
+/// gets its own window).
+fn export_windows(manifest: &Manifest, order: &[PathHash]) -> Vec<Vec<PathHash>> {
+    let mut windows = Vec::new();
+    let mut window = Vec::new();
+    let mut window_bytes = 0u64;
+    for &path_hash in order {
+        let nar_size = manifest.paths[&path_hash].nar_size;
+        if !window.is_empty() && window_bytes + nar_size > CLOSURE_EXPORT_WINDOW_BYTES {
+            windows.push(std::mem::take(&mut window));
+            window_bytes = 0;
+        }
+        window.push(path_hash);
+        window_bytes += nar_size;
+    }
+    if !window.is_empty() {
+        windows.push(window);
+    }
+    windows
+}
+
+/// Append a u64 in Nix wire format (8-byte little endian).
+fn export_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+/// Append a string in Nix wire format (length, bytes, zero-padded to 8).
+fn export_str(out: &mut Vec<u8>, value: &str) {
+    export_u64(out, value.len() as u64);
+    out.extend_from_slice(value.as_bytes());
+    out.resize(out.len() + (8 - value.len() % 8) % 8, 0);
+}
+
+/// One path framed for the export stream: entry marker, NAR, then path
+/// metadata (what `nix-store --import` expects per path).
+fn export_frame(store_dir: &StoreDir, entry: &PathEntry, nar: &[u8]) -> Vec<u8> {
+    let full_path = |path: &crate::manifest::StorePath| format!("{store_dir}/{path}");
+    let mut out = Vec::with_capacity(nar.len() + 512);
+    export_u64(&mut out, 1);
+    out.extend_from_slice(nar);
+    export_u64(&mut out, EXPORT_MAGIC);
+    export_str(&mut out, &full_path(&entry.store_path));
+    export_u64(&mut out, entry.references.len() as u64);
+    for reference in &entry.references {
+        export_str(&mut out, &full_path(reference));
+    }
+    export_str(
+        &mut out,
+        &entry.deriver.as_ref().map(&full_path).unwrap_or_default(),
+    );
+    // Legacy signature slot, always empty.
+    export_u64(&mut out, 0);
+    out
+}
+
+/// The closure of `roots` restricted to manifest members, references
+/// before referrers (`nix-store --import` registers paths in stream
+/// order). References pointing outside the manifest (upstream paths) are
+/// skipped. Iterative DFS: drv chains can be deep.
+fn closure_order(manifest: &Manifest, roots: &[PathHash]) -> Vec<PathHash> {
+    let mut order = Vec::new();
+    let mut seen = BTreeSet::new();
+    for &root in roots {
+        let mut stack = vec![(root, false)];
+        while let Some((hash, children_done)) = stack.pop() {
+            let Some(entry) = manifest.paths.get(&hash) else {
+                continue;
+            };
+            if children_done {
+                order.push(hash);
+                continue;
+            }
+            if !seen.insert(hash) {
+                continue;
+            }
+            stack.push((hash, true));
+            for reference in &entry.references {
+                let child = PathHash::from_store_path(reference);
+                if child != hash && !seen.contains(&child) {
+                    stack.push((child, false));
+                }
+            }
+        }
+    }
+    order
+}
+
+fn closure_roots(manifest: &Manifest, hashes: &str) -> Option<Vec<PathHash>> {
+    let roots: Vec<PathHash> = hashes
+        .split(',')
+        .filter(|part| !part.is_empty())
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    (!roots.is_empty() && roots.iter().all(|root| manifest.paths.contains_key(root)))
+        .then_some(roots)
+}
+
+/// Fetch and frame one window of a closure export.
+async fn export_window(
+    state: &Substituter,
+    view: &ManifestView,
+    window: &[PathHash],
+) -> Result<Vec<u8>, String> {
+    let entries: Vec<(PathHash, &PathEntry)> = window
+        .iter()
+        .map(|hash| (*hash, &view.manifest.paths[hash]))
+        .collect();
+    let needed: BTreeSet<ChunkHash> = entries
+        .iter()
+        .flat_map(|(_, entry)| entry_chunks(entry))
+        .collect();
+    let chunks = Arc::new(
+        state
+            .fetcher
+            .fetch_chunks(view, needed)
+            .await
+            .map_err(|err| {
+                eprintln!("hestia substituter: closure export chunk fetch failed: {err}");
+                err.to_string()
+            })?,
+    );
+
+    let mut out = Vec::new();
+    for (path_hash, entry) in entries {
+        // Prefetched paths are accesses (GC liveness), same as narinfo hits.
+        state.access_log.record(path_hash);
+        let nar = assemble_verified_nar(entry, Arc::clone(&chunks))
+            .await
+            .map_err(|err| {
+                eprintln!("hestia substituter: closure export failed at {path_hash}: {err}");
+                err
+            })?;
+        out.extend_from_slice(&export_frame(&state.store_dir, entry, &nar));
+    }
+    Ok(out)
+}
+
+async fn closure(State(state): State<Arc<Substituter>>, Path(hashes): Path<String>) -> Response {
+    let _activity = state.touch();
+    state.manifest_ready().await;
+
+    let view = state.manifest.view();
+    // Every requested root must be servable; a partial closure would make
+    // the import succeed and the subsequent build fail confusingly.
+    let Some(roots) = closure_roots(&view.manifest, &hashes) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let order = closure_order(&view.manifest, &roots);
+
+    // Stream the closure in windows: each window's chunks are fetched as
+    // one batch, and the next window downloads while the current one is
+    // being sent. A fetch/assembly failure ends the stream mid-transfer,
+    // which fails the client's import (never a silently truncated but
+    // well-formed stream).
+    use futures_util::StreamExt as _;
+    let windows = export_windows(&view.manifest, &order);
+    let frames = futures_util::stream::iter(windows)
+        .map(move |window| {
+            let state = state.clone();
+            let view = view.clone();
+            async move {
+                let result = export_window(&state, &view, &window).await;
+                result.map(Bytes::from).map_err(std::io::Error::other)
+            }
+        })
+        .buffered(2)
+        .chain(futures_util::stream::once(async {
+            // End-of-stream marker.
+            Ok(Bytes::from_static(&[0u8; 8]))
+        }));
+    // Stop after the first error: everything behind it (including the end
+    // marker) is dropped so the client sees a truncated stream.
+    let stream = frames.scan(false, |failed, item| {
+        let stop = *failed;
+        *failed = *failed || item.is_err();
+        futures_util::future::ready((!stop).then_some(item))
+    });
+
+    (
+        [(header::CONTENT_TYPE, "application/x-nix-export")],
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response()
+}
+
+async fn closure_external_references(
+    State(state): State<Arc<Substituter>>,
+    Path(hashes): Path<String>,
+) -> Result<String, StatusCode> {
+    let _activity = state.touch();
+    state.manifest_ready().await;
+
+    let view = state.manifest.view();
+    let roots = closure_roots(&view.manifest, &hashes).ok_or(StatusCode::NOT_FOUND)?;
+    Ok(closure_order(&view.manifest, &roots)
+        .into_iter()
+        .flat_map(|hash| view.manifest.paths[&hash].references.iter())
+        .filter(|reference| {
+            !view
+                .manifest
+                .paths
+                .contains_key(&PathHash::from_store_path(reference))
+        })
+        .map(|reference| format!("{}/{reference}", state.store_dir))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()
+        .join("\n"))
 }
 
 #[cfg(test)]
@@ -724,7 +1223,7 @@ mod tests {
             deriver: None,
             tree: FileTree(FileSystemObject::Regular(Regular {
                 executable: false,
-                contents: ChunkList { chunks: vec![] },
+                contents: ChunkList::default(),
             })),
             last_reachable: 0,
             last_pushed: 0,
@@ -748,6 +1247,114 @@ mod tests {
             Some(&test_path_hash(1))
         );
         assert_eq!(view.by_nar_hash.get(&Hash32::digest([99])), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn narinfo_waits_for_the_startup_manifest_load() {
+        let mut manifest = Manifest::new();
+        manifest.paths.insert(test_path_hash(1), test_entry(1));
+        let store = ManifestStore::new();
+        store.set(manifest);
+
+        let (ready_tx, ready_rx) = tokio::sync::watch::channel(false);
+        let state = Arc::new(
+            Substituter::new(
+                StoreDir::default(),
+                store,
+                AccessLog::new(),
+                TwirpClient::new(reqwest::Client::new(), "http://unused", "token"),
+                reqwest::Client::new(),
+            )
+            .with_manifest_ready(ready_rx),
+        );
+
+        let request = tokio::spawn(narinfo(
+            State(state),
+            Path(format!("{}.narinfo", test_path_hash(1))),
+        ));
+        // The gate is closed: the request must still be pending.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!request.is_finished(), "narinfo answered before the load");
+
+        ready_tx.send(true).unwrap();
+        let response = request.await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn export_windows_split_by_nar_bytes() {
+        let mut manifest = Manifest::default();
+        let sizes = [
+            CLOSURE_EXPORT_WINDOW_BYTES / 2,
+            CLOSURE_EXPORT_WINDOW_BYTES / 2, // fills the first window
+            CLOSURE_EXPORT_WINDOW_BYTES * 3, // oversized: its own window
+            1,
+            1,
+        ];
+        let order: Vec<PathHash> = sizes
+            .iter()
+            .enumerate()
+            .map(|(seed, &nar_size)| {
+                let hash = test_path_hash(seed as u8);
+                let mut entry = test_entry(seed as u8);
+                entry.nar_size = nar_size;
+                manifest.paths.insert(hash, entry);
+                hash
+            })
+            .collect();
+        let windows = export_windows(&manifest, &order);
+        assert_eq!(
+            windows,
+            vec![
+                vec![order[0], order[1]],
+                vec![order[2]],
+                vec![order[3], order[4]],
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_pack_reads_coalesces_gaps_and_reads_ahead() {
+        let gap = PACK_FETCH_GAP_BYTES;
+        let ahead = PACK_READ_AHEAD_BYTES;
+        let pack_size = 100 * ahead;
+
+        // Small gap merges, big gap splits.
+        let spans = [(0, 100), (gap + 100, 100), (10 * ahead, 100)];
+        let reads = plan_pack_reads(&spans, pack_size);
+        assert_eq!(reads, vec![0..ahead, 10 * ahead..11 * ahead]);
+
+        // Read-ahead never runs past the pack end...
+        let reads = plan_pack_reads(&[(pack_size - 50, 50)], pack_size);
+        assert_eq!(reads, vec![pack_size - 50..pack_size]);
+
+        // ...and never truncates a run that is already larger.
+        let reads = plan_pack_reads(&[(0, u32::MAX)], 100);
+        assert_eq!(reads, vec![0..u64::from(u32::MAX)]);
+
+        // Runs that only overlap after extension merge into one read.
+        let reads = plan_pack_reads(&[(0, 100), (2 * gap, 100)], pack_size);
+        assert_eq!(reads, vec![0..2 * gap + ahead]);
+    }
+
+    #[test]
+    fn chunks_in_range_selects_only_fully_contained_chunks() {
+        let index = PackChunkIndex {
+            end: 1000,
+            chunks: vec![
+                (0, 100, ChunkHash::digest([0])),
+                (100, 100, ChunkHash::digest([1])),
+                (300, 100, ChunkHash::digest([2])),
+                (350, 100, ChunkHash::digest([3])), // straddles range end
+            ],
+        };
+        let selected: Vec<ChunkHash> = chunks_in_range(&index, &(100..400))
+            .map(|(.., hash)| hash)
+            .collect();
+        assert_eq!(
+            selected,
+            vec![ChunkHash::digest([1]), ChunkHash::digest([2])]
+        );
     }
 
     #[test]

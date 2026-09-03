@@ -14,6 +14,8 @@
 //! error for us: cache keys are content-addressed, so it means the data is
 //! already there (CAS semantics).
 
+use std::time::Duration;
+
 use bytes::Bytes;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -62,7 +64,22 @@ pub struct CreateCacheEntryResponse {
     pub ok: bool,
     #[serde(default)]
     pub signed_upload_url: String,
+    /// Why the reservation was refused. A read-only token is denied with
+    /// `ok=false` and this set (not a Twirp error), so it is the only way
+    /// to tell a denial from a genuinely taken key.
+    #[serde(default, alias = "message")]
+    pub msg: String,
 }
+
+/// Prefix the receiver puts on a read-only-token denial. Matches
+/// `CACHE_WRITE_DENIED_PREFIX` in @actions/toolkit.
+pub const CACHE_WRITE_DENIED_PREFIX: &str = "cache write denied:";
+
+const WRITE_PROBE_KEY: &str = "hestia-write-probe-v1";
+
+/// Finalize retries when the freshly uploaded entry is not yet visible.
+const FINALIZE_MAX_ATTEMPTS: u32 = 5;
+const FINALIZE_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct FinalizeCacheEntryUploadRequest {
@@ -247,10 +264,27 @@ impl TwirpClient {
                     upload_url: response.signed_upload_url,
                 })
             }
-            // Some backends signal "exists" with ok=false instead of a Twirp
-            // error; treat both the same.
+            // Distinct from a taken key: without this the save loop retries
+            // the denial as a conflict and gives up with a misleading error.
+            Ok(response) if response.msg.starts_with(CACHE_WRITE_DENIED_PREFIX) => {
+                Err(Error::WriteDenied {
+                    reason: response.msg,
+                })
+            }
             Ok(_) => Ok(Reservation::AlreadyExists),
             Err(err) if err.is_already_exists() => Ok(Reservation::AlreadyExists),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Whether the runtime token may write to the cache. Scopes are not
+    /// advertised, so the only way to know is to attempt a reservation. The
+    /// key is fixed so a writable token reserves it at most once (later
+    /// probes hit already_exists); it is never finalized and expires.
+    pub async fn probe_writable(&self) -> Result<bool, Error> {
+        match self.create_cache_entry(WRITE_PROBE_KEY).await {
+            Ok(_) => Ok(true),
+            Err(Error::WriteDenied { .. }) => Ok(false),
             Err(err) => Err(err),
         }
     }
@@ -263,8 +297,22 @@ impl TwirpClient {
             size_bytes,
             version: self.version.clone(),
         };
-        let response: FinalizeCacheEntryUploadResponse =
-            self.call("FinalizeCacheEntryUpload", &request).await?;
+        // Finalize occasionally answers not_found for an entry this writer
+        // just reserved and uploaded (the blob is not yet visible to the
+        // finalize handler). It is idempotent, so retry before giving up.
+        let mut attempts = 0;
+        let response: FinalizeCacheEntryUploadResponse = loop {
+            attempts += 1;
+            match self
+                .call::<_, FinalizeCacheEntryUploadResponse>("FinalizeCacheEntryUpload", &request)
+                .await
+            {
+                Err(err) if err.is_not_found() && attempts < FINALIZE_MAX_ATTEMPTS => {
+                    tokio::time::sleep(FINALIZE_RETRY_DELAY).await;
+                }
+                other => break other?,
+            }
+        };
         if !response.ok {
             return Err(Error::InvalidResponse(format!(
                 "FinalizeCacheEntryUpload for {key} returned ok=false"
@@ -445,5 +493,28 @@ mod tests {
             msg: error.msg,
         };
         assert!(parsed.is_already_exists());
+    }
+
+    #[test]
+    fn create_cache_entry_response_carries_the_denial_message() {
+        let denied: CreateCacheEntryResponse = serde_json::from_str(
+            r#"{"ok": false, "message": "cache write denied: token has no writable scopes"}"#,
+        )
+        .unwrap();
+        assert!(!denied.ok);
+        assert!(denied.msg.starts_with(CACHE_WRITE_DENIED_PREFIX));
+
+        let taken: CreateCacheEntryResponse = serde_json::from_str(r#"{"ok": false}"#).unwrap();
+        assert!(!taken.msg.starts_with(CACHE_WRITE_DENIED_PREFIX));
+    }
+
+    #[test]
+    fn not_found_is_recognized_for_finalize_retry() {
+        let err = Error::Twirp {
+            method: "FinalizeCacheEntryUpload".into(),
+            code: "not_found".into(),
+            msg: "cache entry not found".into(),
+        };
+        assert!(err.is_not_found());
     }
 }
