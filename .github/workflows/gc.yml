@@ -39,7 +39,7 @@ jobs:
       actions: write
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
       - uses: NixOS/nix-installer-action@main
         if: vars.HESTIA_DOGFOOD != 'true'
       - name: Build hestia
