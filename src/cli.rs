@@ -51,26 +51,40 @@ pub struct ServeArgs {
     #[arg(long)]
     pub branch: Option<String>,
 
+    /// Workflow name for the manifest root key
+    /// [default: the file name in $GITHUB_WORKFLOW_REF, or none].
+    #[arg(long)]
+    pub workflow: Option<String>,
+
     /// Nix system string for the manifest root key [default: detected].
     #[arg(long)]
     pub system: Option<String>,
 
-    /// Skip paths signed by an upstream cache (see
-    /// --upstream-cache-key-name) instead of caching them.
+    /// Skip paths signed by an upstream cache instead of caching them.
     #[arg(long)]
     pub upstream_cache_filter: bool,
 
     /// Signing key names treated as upstream caches by
-    /// --upstream-cache-filter. Repeatable.
+    /// --upstream-cache-filter. Repeatable
+    /// [default: every key not passed as --local-key-name].
     #[arg(
         long = "upstream-cache-key-name",
         value_name = "KEY_NAME",
-        default_value = "cache.nixos.org-1",
         // Without the filter flag the names are discarded; rejecting the
         // combination beats silently ignoring an explicit configuration.
         requires = "upstream_cache_filter"
     )]
     pub upstream_cache_key_names: Vec<String>,
+
+    /// Signing key names of this runner's own builds, which
+    /// --upstream-cache-filter keeps caching when no
+    /// --upstream-cache-key-name is passed. Repeatable.
+    #[arg(
+        long = "local-key-name",
+        value_name = "KEY_NAME",
+        requires = "upstream_cache_filter"
+    )]
+    pub local_key_names: Vec<String>,
 
     /// Apply --upstream-cache-filter to registered derivation closures.
     /// Use `hestia prefetch` to retain bulk closure fetching.
@@ -148,6 +162,10 @@ pub struct HookArgs {
     #[arg(long, default_value = DEFAULT_SOCKET)]
     pub socket: PathBuf,
 
+    /// Register nothing if $DRV_PATH is a fixed-output derivation.
+    #[arg(long)]
+    pub skip_fods: bool,
+
     /// Store paths to register; falls back to $OUT_PATHS if empty.
     #[arg(value_name = "PATH")]
     pub paths: Vec<PathBuf>,
@@ -206,12 +224,14 @@ mod tests {
         assert_eq!(args.idle_exit, None);
 
         assert_eq!(args.branch, None);
+        assert_eq!(args.workflow, None);
         assert_eq!(args.system, None);
         assert!(!args.upstream_cache_filter);
         assert!(!args.filter_drv_closures);
         assert!(!args.no_closure);
         assert!(!args.read_only);
-        assert_eq!(args.upstream_cache_key_names, vec!["cache.nixos.org-1"]);
+        assert!(args.upstream_cache_key_names.is_empty());
+        assert!(args.local_key_names.is_empty());
         assert_eq!(
             args.db_path,
             PathBuf::from(crate::pathinfo::DEFAULT_DB_PATH)
@@ -228,6 +248,8 @@ mod tests {
             "120",
             "--branch",
             "main",
+            "--workflow",
+            "nightly.yml",
             "--system",
             "riscv64-linux",
             "--upstream-cache-filter",
@@ -248,6 +270,7 @@ mod tests {
         assert_eq!(args.listen, "0.0.0.0:8080");
         assert_eq!(args.idle_exit, Some(120));
         assert_eq!(args.branch.as_deref(), Some("main"));
+        assert_eq!(args.workflow.as_deref(), Some("nightly.yml"));
         assert_eq!(args.system.as_deref(), Some("riscv64-linux"));
         assert!(args.upstream_cache_filter);
         assert!(args.filter_drv_closures);

@@ -115,9 +115,10 @@ struct ManifestView {
     /// (0 = unknown or no manifest yet).
     version: u64,
     /// Packs observed to be evicted from the cache. Affected paths 404
-    /// already at narinfo time. Lives inside the view so every manifest
-    /// replacement starts from an empty set.
-    missing_packs: Mutex<BTreeSet<PackHash>>,
+    /// already at narinfo time. Shared by the views of one version, as a
+    /// request marks packs on the view it started with. A newer manifest
+    /// starts from an empty set.
+    missing_packs: Arc<Mutex<BTreeSet<PackHash>>>,
 }
 
 impl ManifestView {
@@ -175,7 +176,7 @@ impl ManifestView {
             by_nar_hash,
             pack_index,
             version,
-            missing_packs: Mutex::new(BTreeSet::new()),
+            missing_packs: Arc::default(),
         }
     }
 }
@@ -212,14 +213,32 @@ impl ManifestStore {
     /// served one. Used by the startup load, which runs concurrently with
     /// the daemon: a drain may commit (and publish) a newer manifest before
     /// the initial load finishes, and that newer version must win.
+    ///
+    /// A load of the served version is merged in: other refs also read the
+    /// default branch's manifest, which changes without their own version
+    /// changing, and two such loads cannot be ordered. The merged view keeps
+    /// the evicted-pack marks.
     pub fn set_version_if_newer(&self, manifest: Manifest, version: u64) {
         let mut inner = self.inner.write().expect("manifest lock poisoned");
-        if version > inner.version {
-            *inner = Arc::new(ManifestView::new(manifest, version));
-        }
+        let (manifest, missing_packs) = match version.cmp(&inner.version) {
+            std::cmp::Ordering::Less => return,
+            std::cmp::Ordering::Greater => (manifest, Arc::default()),
+            std::cmp::Ordering::Equal => {
+                let merged = inner.manifest.clone().merge(manifest);
+                if merged == inner.manifest {
+                    return;
+                }
+                (merged, Arc::clone(&inner.missing_packs))
+            }
+        };
+        *inner = Arc::new(ManifestView {
+            missing_packs,
+            ..ManifestView::new(manifest, version)
+        });
     }
 
-    /// The served manifest and its version (clone; manifests are small).
+    /// The served manifest and its version. The clone shares its path
+    /// entries with the served manifest.
     pub fn versioned(&self) -> (u64, Manifest) {
         let view = self.view();
         (view.version, view.manifest.clone())
@@ -1039,7 +1058,7 @@ fn export_frame(store_dir: &StoreDir, entry: &PathEntry, nar: &[u8]) -> Vec<u8> 
     }
     export_str(
         &mut out,
-        &entry.deriver.as_ref().map(&full_path).unwrap_or_default(),
+        &entry.deriver.as_ref().map(full_path).unwrap_or_default(),
     );
     // Legacy signature slot, always empty.
     export_u64(&mut out, 0);
@@ -1097,7 +1116,7 @@ async fn export_window(
 ) -> Result<Vec<u8>, String> {
     let entries: Vec<(PathHash, &PathEntry)> = window
         .iter()
-        .map(|hash| (*hash, &view.manifest.paths[hash]))
+        .map(|hash| (*hash, &*view.manifest.paths[hash]))
         .collect();
     let needed: BTreeSet<ChunkHash> = entries
         .iter()
@@ -1236,8 +1255,12 @@ mod tests {
         assert_eq!(store.path_count(), 0);
 
         let mut manifest = Manifest::new();
-        manifest.paths.insert(test_path_hash(1), test_entry(1));
-        manifest.paths.insert(test_path_hash(2), test_entry(2));
+        manifest
+            .paths
+            .insert(test_path_hash(1), test_entry(1).into());
+        manifest
+            .paths
+            .insert(test_path_hash(2), test_entry(2).into());
         store.set(manifest);
 
         assert_eq!(store.path_count(), 2);
@@ -1249,10 +1272,51 @@ mod tests {
         assert_eq!(view.by_nar_hash.get(&Hash32::digest([99])), None);
     }
 
+    #[test]
+    fn loads_of_the_served_version_only_add_paths() {
+        let manifest = |seeds: &[u8]| {
+            let mut manifest = Manifest::new();
+            for seed in seeds {
+                manifest
+                    .paths
+                    .insert(test_path_hash(*seed), test_entry(*seed).into());
+            }
+            manifest
+        };
+        let paths = |store: &ManifestStore| -> Vec<PathHash> {
+            store.view().manifest.paths.keys().copied().collect()
+        };
+        let store = ManifestStore::new();
+        store.set_version_if_newer(manifest(&[1, 2]), 1);
+
+        // No change keeps the view, and with it the evicted-pack marks.
+        let view = store.view();
+        store.set_version_if_newer(manifest(&[1, 2]), 1);
+        assert!(Arc::ptr_eq(&view, &store.view()));
+
+        // A slower load with an older default-branch manifest removes
+        // nothing.
+        store.set_version_if_newer(manifest(&[1]), 1);
+        assert_eq!(paths(&store), [1, 2].map(test_path_hash));
+
+        store.set_version_if_newer(manifest(&[3]), 1);
+        assert_eq!(paths(&store), [1, 2, 3].map(test_path_hash));
+        // A request still on the old view marks packs for the new one too.
+        assert!(Arc::ptr_eq(
+            &view.missing_packs,
+            &store.view().missing_packs
+        ));
+
+        store.set_version_if_newer(manifest(&[4]), 0);
+        assert_eq!(paths(&store), [1, 2, 3].map(test_path_hash));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn narinfo_waits_for_the_startup_manifest_load() {
         let mut manifest = Manifest::new();
-        manifest.paths.insert(test_path_hash(1), test_entry(1));
+        manifest
+            .paths
+            .insert(test_path_hash(1), test_entry(1).into());
         let store = ManifestStore::new();
         store.set(manifest);
 
@@ -1298,7 +1362,7 @@ mod tests {
                 let hash = test_path_hash(seed as u8);
                 let mut entry = test_entry(seed as u8);
                 entry.nar_size = nar_size;
-                manifest.paths.insert(hash, entry);
+                manifest.paths.insert(hash, entry.into());
                 hash
             })
             .collect();

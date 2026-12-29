@@ -108,18 +108,19 @@ regardless; recording their offsets during that scan is free.
 Restoration keys off whether a file's `rewrites` is non-empty, so
 reference-free files pass through untouched (and keep the single-chunk
 zero-copy fast path). Correctness is checked, not assumed: the write
-pipeline re-derives the NAR hash through the same restore path before
-upload, and the substituter re-verifies the full NAR hash before
-serving. Any disagreement is a 404, and Nix falls through.
+pipeline derives the NAR hash from the chunks and the position table
+and compares it with the one Nix recorded before upload, and the
+substituter re-verifies the full NAR hash before serving. Any
+disagreement is a 404, and Nix falls through.
 
 ### Roots and GC
 
-What stays alive is decided by roots, one per branch and system (e.g.
-`main-x86_64-linux`). Every drain rewrites its root to the paths the
-job pushed or accessed. Roots from the same workflow run merge by
-union, so matrix legs accumulate into one closure no matter how far
-apart they finish; a later run replaces the root, which is what lets
-old closures die. The full GC story (mark, sweep, repack, eviction
+What stays alive is decided by roots, one per branch, workflow and
+system (e.g. `main-ci.yml-x86_64-linux`). Every drain rewrites its root
+to the paths the job pushed or accessed. Roots from the same workflow
+run merge by union, so matrix legs accumulate into one closure no matter
+how far apart they finish; a later run of the same workflow replaces the
+root, which is what lets old closures die. The full GC story (mark, sweep, repack, eviction
 touching) lives at the top of `src/gc.rs`.
 
 ### Crash safety

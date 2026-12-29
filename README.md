@@ -185,20 +185,23 @@ rebuild, never wrong build inputs.
 ### Roots
 
 Every job records the paths it pushed and the paths it downloaded under a
-*root* named `<branch>-<system>`, e.g. `main-x86_64-linux`. The branch part
-comes from `$GITHUB_REF_NAME` (override with `--branch`), the system part is
-detected (override with `--system`). Anything reachable from a root survives
-garbage collection; everything else is deleted once it falls out of the push
-grace period.
+*root* named `<branch>-<workflow>-<system>`, e.g. `main-ci.yml-x86_64-linux`.
+The branch part comes from `$GITHUB_REF_NAME` (override with `--branch`), the
+workflow part is the workflow's file name in `$GITHUB_WORKFLOW_REF` (override
+with `--workflow`), and the system part is detected (override with
+`--system`). Anything reachable from a root survives garbage collection;
+everything else is deleted once it falls out of the push grace period.
 
 Matrix jobs of one workflow run share their root: their closures are
-unioned, however far apart the jobs finish. A new run replaces the root, so
-old closures become collectable.
+unioned, however far apart the jobs finish. A new run of the same workflow
+replaces the root, so old closures become collectable. Other workflows on the
+branch (a release or a scheduled workflow beside CI) keep roots of their own,
+so none of them evicts what another still needs.
 
-Pull requests get their own roots (`123/merge-x86_64-linux`), so a PR cannot
-evict paths the default branch still needs. Roots that stop being updated
-(merged PRs, deleted branches) expire after `--root-ttl` (14 days by
-default) and their paths become collectable.
+Pull requests get their own roots (`123/merge-ci.yml-x86_64-linux`), so a
+PR cannot evict paths the default branch still needs. Roots that stop being
+updated (merged PRs, deleted branches, renamed workflow files) expire
+after `--root-ttl` (14 days by default) and their paths become collectable.
 
 Roots are how hestia decides what is still alive. They are unrelated to
 GitHub's own cache access scoping (who may read or write entries, see
@@ -217,10 +220,13 @@ All inputs are optional; the defaults work for the quick start above.
 | `socket` | `/tmp/hestia/hook.sock` | Post-build-hook unix socket path. |
 | `drain-timeout` | `300` | Seconds the post-job step waits for the final upload. |
 | `upstream-cache-filter` | `false` | Skip paths signed by an upstream cache instead of caching them (saves quota for big closures). |
-| `upstream-cache-key-names` | `cache.nixos.org-1` | Space-separated key names treated as upstream caches by the filter. |
+| `upstream-cache-key-names` | every key not in `local-key-names` | Space-separated key names treated as upstream caches by the filter. |
+| `local-key-names` | readable `secret-key-files` | Space-separated key names of this runner's own builds, which the filter keeps caching when `upstream-cache-key-names` is unset. |
 | `filter-drv-closures` | `false` | Apply the upstream filter to registered derivation closures; requires `upstream-cache-filter`. Use `hestia prefetch` for bulk closure fetching. |
 | `read-only` | `false` | Substitute from the cache but never write to it (no post-build-hook, no drain). |
+| `no-hook` | `false` | Skip installing `post-build-hook` while keeping the daemon writable (register outputs explicitly via `hestia hook`). |
 | `no-closure` | `false` | Cache built paths only, without their runtime closure. |
+| `skip-fods` | `false` | Do not cache the outputs of fixed-output derivations, such as fetched sources. |
 
 The GC workflow takes one input: `dry-run` (plan only, delete nothing); see
 [`.github/workflows/gc.yml`](.github/workflows/gc.yml).
@@ -313,10 +319,11 @@ rebuilt.
   workflows of the repo (including `actions/cache` users). GitHub evicts
   least-recently-used entries under pressure and after 7 days idle. Hestia
   treats the cache as lossy: evicted paths are rebuilt and re-pushed.
-* **Branch scoping.** PR builds read the default branch's cache but write
-  only their own scope; GitHub enforces this server-side and it cannot be
-  disabled. The shared cache therefore only grows when the default branch
-  builds, and main does one full rebuild of changed paths after every merge.
+* **Branch scoping.** Builds of pull requests and of other branches read the
+  default branch's cache, including what it adds later, and their own
+  earlier builds, but write only their own scope; GitHub enforces this server-side and it cannot be disabled. The
+  shared cache therefore only grows when the default branch builds, and main
+  does one full rebuild of changed paths after every merge.
   Run GC on the default branch only.
 * **CI-only.** The cache API is unreachable from outside GitHub Actions;
   hestia cannot serve developer machines. Use cachix/attic for that.

@@ -49,7 +49,9 @@ const MAX_PACK_VERIFY_ENTRIES: u64 = 1000;
 use crate::cli::ServeArgs;
 use crate::gha::twirp::TwirpClient;
 use crate::pathinfo::StoreDatabase;
-use crate::pipeline::{self, AccessLog, MANIFEST_PREFIX, PipelineContext, now_unix};
+use crate::pipeline::{
+    self, AccessLog, BRANCH_MANIFEST_PREFIX, MANIFEST_PREFIX, PipelineContext, now_unix,
+};
 use crate::protocol::{DrainStats, Request, Response, encode_line};
 use crate::substituter::{ManifestStore, Substituter, verify_packs};
 use crate::upstream::UpstreamFilter;
@@ -418,6 +420,20 @@ impl Daemon {
     }
 }
 
+/// The manifest family that a run on `git_ref` writes, and one that it only
+/// reads. Every ref but the default branch has a cache scope of its own.
+fn manifest_families(
+    git_ref: Option<&str>,
+    default_ref: Option<&str>,
+) -> (&'static str, Option<&'static str>) {
+    match (git_ref, default_ref) {
+        (Some(git_ref), Some(default_ref)) if git_ref != default_ref => {
+            (BRANCH_MANIFEST_PREFIX, Some(MANIFEST_PREFIX))
+        }
+        _ => (MANIFEST_PREFIX, None),
+    }
+}
+
 /// Load the newest committed manifest and publish it into the served
 /// store if it is newer than the current view. A drain may have published
 /// a newer manifest while the load was in flight (or the load may return a
@@ -428,12 +444,10 @@ async fn load_published_manifest(
     twirp: &TwirpClient,
     http: &reqwest::Client,
     manifest_store: &ManifestStore,
+    (own, base): (&str, Option<&str>),
 ) {
-    let save = crate::gha::savemutable::SaveMutable::new(twirp, http, MANIFEST_PREFIX);
-    match save.load().await {
-        Ok(Some(entry)) => manifest_store
-            .set_version_if_newer(pipeline::decode_manifest_or_empty(&entry.data), entry.index),
-        Ok(None) => {}
+    match pipeline::load_manifests(twirp, http, own, base).await {
+        Ok((version, manifest)) => manifest_store.set_version_if_newer(manifest, version),
         Err(err) => {
             eprintln!("hestia serve: cannot load the manifest, substituting nothing: {err}");
         }
@@ -573,11 +587,14 @@ pub async fn run(args: &ServeArgs) -> ExitCode {
     }
 
     // The filter is opt-in: by default everything is cached, upstream-served
-    // paths included. An empty filter skips nothing.
-    let upstream = if args.upstream_cache_filter {
-        UpstreamFilter::new(args.upstream_cache_key_names.iter().cloned())
-    } else {
+    // paths included. Without explicit key names, every signature that is
+    // not a --local-key-name counts as upstream.
+    let upstream = if !args.upstream_cache_filter {
         UpstreamFilter::new(Vec::new())
+    } else if args.upstream_cache_key_names.is_empty() {
+        UpstreamFilter::any_signed(args.local_key_names.iter().cloned())
+    } else {
+        UpstreamFilter::new(args.upstream_cache_key_names.iter().cloned())
     };
 
     let branch = args
@@ -586,14 +603,27 @@ pub async fn run(args: &ServeArgs) -> ExitCode {
         .or_else(|| std::env::var("GITHUB_REF_NAME").ok())
         .filter(|branch| !branch.is_empty())
         .unwrap_or_else(|| "local".to_string());
+    let workflow = args
+        .workflow
+        .clone()
+        .or_else(|| {
+            let workflow_ref = std::env::var("GITHUB_WORKFLOW_REF").ok()?;
+            pipeline::workflow_of_ref(&workflow_ref).map(str::to_string)
+        })
+        .filter(|workflow| !workflow.is_empty());
     let system = args.system.clone().unwrap_or_else(pipeline::current_system);
 
     // Explicit via --read-only, else set by the write probe spawned once
     // the listeners are bound (below).
     let read_only = Arc::new(AtomicBool::new(args.read_only));
 
+    let families = manifest_families(
+        std::env::var("GITHUB_REF").ok().as_deref(),
+        crate::gha::default_ref().as_deref(),
+    );
+
     let store_dir = store.store_dir().clone();
-    let root_key = pipeline::root_key(&branch, &system);
+    let root_key = pipeline::root_key(&branch, workflow.as_deref(), &system);
     let pipeline = PipelineContext {
         twirp: twirp.clone(),
         http: http.clone(),
@@ -605,7 +635,8 @@ pub async fn run(args: &ServeArgs) -> ExitCode {
         run_id: std::env::var("GITHUB_RUN_ID")
             .ok()
             .filter(|id| !id.is_empty()),
-        manifest_prefix: MANIFEST_PREFIX.to_string(),
+        manifest_prefix: families.0.to_string(),
+        base_manifest_prefix: families.1.map(str::to_string),
         pack_target_size: pipeline::PACK_TARGET_SIZE,
         read_only: read_only.clone(),
         // Replaced by Daemon::bind with the daemon's shared ManifestStore.
@@ -671,7 +702,7 @@ pub async fn run(args: &ServeArgs) -> ExitCode {
             let http = http.clone();
             let manifest_store = manifest_store.clone();
             Box::pin(async move {
-                load_published_manifest(&twirp, &http, &manifest_store).await;
+                load_published_manifest(&twirp, &http, &manifest_store, families).await;
             })
         })
     });
@@ -697,7 +728,7 @@ pub async fn run(args: &ServeArgs) -> ExitCode {
                 let twirp = twirp.clone();
                 let http = http.clone();
                 let manifest_store = manifest_store.clone();
-                async move { load_published_manifest(&twirp, &http, &manifest_store).await }
+                async move { load_published_manifest(&twirp, &http, &manifest_store, families).await }
             };
             wait_for_manifest_version(&manifest_store, min_version, reload).await;
             let _ = manifest_ready_tx.send(true);
@@ -854,5 +885,25 @@ mod tests {
         assert!(!is_transient_accept_error(
             &std::io::Error::from_raw_os_error(libc::EBADF)
         ));
+    }
+
+    #[test]
+    fn only_the_default_branch_writes_the_shared_manifests() {
+        let main = Some("refs/heads/main");
+        for other in [
+            "refs/pull/7/merge",
+            "refs/heads/feature",
+            "refs/heads/gh-readonly-queue/main/pr-7-0123abc",
+            "refs/tags/v1.0.0",
+        ] {
+            assert_eq!(
+                manifest_families(Some(other), main),
+                ("m3b", Some("m3")),
+                "{other}"
+            );
+        }
+        assert_eq!(manifest_families(main, main), ("m3", None));
+        // Outside GitHub Actions there are no scopes.
+        assert_eq!(manifest_families(None, None), ("m3", None));
     }
 }

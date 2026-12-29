@@ -82,18 +82,21 @@ integration tests use it.
 | `socket` | per-invocation temp path | Post-build-hook unix socket path. |
 | `drain-timeout` | `300` | Seconds the post-job step waits for the final upload. |
 | `upstream-cache-filter` | `false` | Skip paths signed by an upstream cache instead of caching them (saves quota for big closures). |
-| `upstream-cache-key-names` | `cache.nixos.org-1` | Space-separated key names treated as upstream caches by the filter. |
+| `upstream-cache-key-names` | every key not in `local-key-names` | Space-separated key names treated as upstream caches by the filter. |
+| `local-key-names` | readable `secret-key-files` | Space-separated key names of this runner's own builds, which the filter keeps caching when `upstream-cache-key-names` is unset. |
 | `filter-drv-closures` | `false` | Apply the upstream filter to registered derivation closures; requires `upstream-cache-filter`. Use `hestia prefetch` for bulk closure fetching. |
 | `read-only` | `false` | Substitute from the cache but never write to it (no post-build-hook, no drain). |
+| `no-hook` | `false` | Skip installing `post-build-hook` while keeping the daemon writable (register outputs explicitly via `hestia hook`). |
 | `no-closure` | `false` | Cache built paths only, without their runtime closure. |
+| `skip-fods` | `false` | Do not cache the outputs of fixed-output derivations, such as fetched sources. |
 
 ## Garbage collection
 
 The cache needs a periodic GC run on the default branch: PR-scoped caches die
 with their branch, but the default branch scope grows forever unless
-something prunes it. Copy
-[`.github/workflows/gc.yml`](../.github/workflows/gc.yml) from the hestia
-repository as a starting point.
+something prunes it. Use `Mic92/hestia/gc@v3` on a schedule with
+`permissions: { actions: write, contents: read }` (see
+[`.github/workflows/gc.yml`](../.github/workflows/gc.yml) as an example).
 
 ## Permissions
 

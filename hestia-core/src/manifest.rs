@@ -6,6 +6,7 @@
 //! without breaking older readers.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -278,7 +279,7 @@ pub struct PathEntry<C = ChunkList> {
 
 impl<C> PathEntry<C> {
     /// Convert the file contents with `f`, keeping everything else.
-    fn map_contents<D, E>(self, f: &mut impl FnMut(&C) -> Result<D, E>) -> Result<PathEntry<D>, E> {
+    fn map_contents<D, E>(self, f: &mut impl FnMut(C) -> Result<D, E>) -> Result<PathEntry<D>, E> {
         Ok(PathEntry {
             store_path: self.store_path,
             nar_hash: self.nar_hash,
@@ -286,14 +287,14 @@ impl<C> PathEntry<C> {
             references: self.references,
             ca: self.ca,
             deriver: self.deriver,
-            tree: map_tree(&self.tree, f)?,
+            tree: map_tree(self.tree, f)?,
             last_reachable: self.last_reachable,
             last_pushed: self.last_pushed,
         })
     }
 }
 
-/// A GC root: the set of paths one (branch, system) pair currently needs.
+/// A GC root: the set of paths one (branch, workflow, system) currently needs.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Root {
     #[serde(default)]
@@ -314,11 +315,11 @@ pub struct Root {
 /// [`Manifest::decode`] translate to and from the columnar wire form.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Manifest {
-    pub paths: BTreeMap<PathHash, PathEntry>,
+    pub paths: BTreeMap<PathHash, Arc<PathEntry>>,
     pub chunks: BTreeMap<ChunkHash, ChunkLocation>,
     /// Packs keyed by hash, so dedup-by-hash is the natural merge operation.
     pub packs: BTreeMap<PackHash, PackInfo>,
-    /// Roots keyed by "branch-system", e.g. "main-x86_64-linux".
+    /// Roots keyed by "branch-workflow-system", e.g. "main-ci.yml-x86_64-linux".
     pub roots: BTreeMap<String, Root>,
 }
 
@@ -336,7 +337,10 @@ impl PathEntry {
     }
 
     /// Merge two entries describing the same store path.
-    fn merge(a: Self, b: Self) -> Self {
+    ///
+    /// Entries are shared between the manifests of a process. Equal entries
+    /// keep `a`, so merging into the longer-lived manifest keeps one copy.
+    fn merge(a: Arc<Self>, b: Arc<Self>) -> Arc<Self> {
         // Identical entries are the common case (drain commits merge
         // near-identical manifests on every retry); skip the tie-break
         // below, which clones and CBOR-serializes both entries.
@@ -368,8 +372,11 @@ impl PathEntry {
         };
         let (mut winner, loser) = if a_wins { (a, b) } else { (b, a) };
         // Clocks advance monotonically across both histories.
-        winner.last_reachable = winner.last_reachable.max(loser.last_reachable);
-        winner.last_pushed = winner.last_pushed.max(loser.last_pushed);
+        if loser.last_reachable > winner.last_reachable || loser.last_pushed > winner.last_pushed {
+            let winner = Arc::make_mut(&mut winner);
+            winner.last_reachable = winner.last_reachable.max(loser.last_reachable);
+            winner.last_pushed = winner.last_pushed.max(loser.last_pushed);
+        }
         winner
     }
 }
@@ -485,8 +492,10 @@ impl Manifest {
     /// GC mark phase: bump `last_reachable` of every reachable path to `now`.
     pub fn mark_reachable(&mut self, now: u64) {
         for path in self.reachable() {
-            if let Some(entry) = self.paths.get_mut(&path) {
-                entry.last_reachable = entry.last_reachable.max(now);
+            if let Some(entry) = self.paths.get_mut(&path)
+                && entry.last_reachable < now
+            {
+                Arc::make_mut(entry).last_reachable = now;
             }
         }
     }
@@ -549,8 +558,11 @@ struct WireChunkList {
 /// The hash tables are concatenated, sorted hashes; a hash's position is
 /// its table index. Location rows are parallel arrays sorted by
 /// (pack index, offset), with offsets delta-encoded within each pack.
+///
+/// `P` is the paths column: a map when decoding, [`WirePaths`] when
+/// encoding.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct WireManifest {
+struct WireManifest<P = BTreeMap<PathHash, PathEntry<WireChunkList>>> {
     #[serde(default)]
     chunk_hashes: Blob,
     #[serde(default)]
@@ -571,27 +583,65 @@ struct WireManifest {
     #[serde(default)]
     pack_infos: BTreeMap<u64, PackInfo>,
     #[serde(default)]
-    paths: BTreeMap<PathHash, PathEntry<WireChunkList>>,
+    paths: P,
     #[serde(default)]
     roots: BTreeMap<String, Root>,
 }
 
+/// The paths column of a manifest being encoded. Converts one entry at a
+/// time, so that no second copy of all file trees is held.
+struct WirePaths<'a> {
+    paths: &'a BTreeMap<PathHash, Arc<PathEntry>>,
+    /// Sorted, as in the encoded chunk table.
+    chunk_table: Vec<ChunkHash>,
+}
+
+impl WirePaths<'_> {
+    fn chunk_index(&self, hash: &ChunkHash) -> u64 {
+        self.chunk_table
+            .binary_search(hash)
+            .expect("the chunk table holds every chunk of the manifest") as u64
+    }
+}
+
+impl Serialize for WirePaths<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        let mut map = serializer.serialize_map(Some(self.paths.len()))?;
+        for (hash, entry) in self.paths {
+            let entry = PathEntry::clone(entry).map_contents(&mut |list: ChunkList| {
+                Ok::<_, std::convert::Infallible>(WireChunkList {
+                    chunks: list
+                        .chunks
+                        .iter()
+                        .map(|hash| self.chunk_index(hash))
+                        .collect(),
+                    rewrites: list.rewrites,
+                })
+            });
+            let Ok(entry) = entry;
+            map.serialize_entry(hash, &entry)?;
+        }
+        map.end()
+    }
+}
+
 /// Rebuild a tree with its file contents transformed by `f`.
 fn map_tree<A, B, E>(
-    tree: &FileTree<A>,
-    f: &mut impl FnMut(&A) -> Result<B, E>,
+    tree: FileTree<A>,
+    f: &mut impl FnMut(A) -> Result<B, E>,
 ) -> Result<FileTree<B>, E> {
-    Ok(FileTree(match &tree.0 {
+    Ok(FileTree(match tree.0 {
         FileSystemObject::Regular(regular) => FileSystemObject::Regular(Regular {
             executable: regular.executable,
-            contents: f(&regular.contents)?,
+            contents: f(regular.contents)?,
         }),
-        FileSystemObject::Symlink(symlink) => FileSystemObject::Symlink(symlink.clone()),
+        FileSystemObject::Symlink(symlink) => FileSystemObject::Symlink(symlink),
         FileSystemObject::Directory(directory) => FileSystemObject::Directory(Directory {
             entries: directory
                 .entries
-                .iter()
-                .map(|(name, child)| Ok((name.clone(), Box::new(map_tree(child, f)?))))
+                .into_iter()
+                .map(|(name, child)| Ok((name, Box::new(map_tree(*child, f)?))))
                 .collect::<Result<BTreeMap<_, _>, E>>()?,
         }),
     }))
@@ -616,11 +666,27 @@ const ZSTD_LEVEL: i32 = 9;
 
 /// Decompression bound for stored manifest blobs.
 ///
-/// The GHA cache is not trusted storage. Without a bound, a small zstd bomb
-/// would abort every serve, drain, and GC in the allocator. A 28 GiB NAR /
-/// 4.4k-path workload measured ~70 MiB of manifest CBOR, so 256 MiB leaves
-/// headroom while an over-long stream surfaces as a normal decode error.
-const MAX_MANIFEST_CBOR_BYTES: u64 = 256 * 1024 * 1024;
+/// A corrupt blob then surfaces as a decode error, not as an abort in the
+/// allocator. Whoever can write a manifest already decides what is
+/// substituted, so the bound guards against nothing else. Busy
+/// repositories reached 256 MiB within weeks.
+const MAX_MANIFEST_CBOR_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Parse the CBOR of a stored manifest blob from the decompression stream,
+/// so that it is never held in full.
+fn decode_wire<T: serde::de::DeserializeOwned>(data: &[u8], bound: u64) -> Result<T, Error> {
+    use std::io::Read as _;
+    // One byte past the bound tells an oversized stream from one that
+    // ends at the bound.
+    let mut cbor = std::io::BufReader::new(zstd::Decoder::with_buffer(data)?.take(bound + 1));
+    let wire = ciborium::from_reader(&mut cbor);
+    if cbor.get_ref().limit() == 0 {
+        return Err(Error::InvalidEncoding(format!(
+            "manifest decompresses past the {bound}-byte bound"
+        )));
+    }
+    Ok(wire?)
+}
 
 impl Manifest {
     pub fn new() -> Self {
@@ -629,44 +695,49 @@ impl Manifest {
 
     /// Serialize to zstd-compressed columnar CBOR.
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
-        let mut cbor = Vec::new();
-        ciborium::into_writer(&self.to_wire()?, &mut cbor)?;
-        Ok(zstd::encode_all(cbor.as_slice(), ZSTD_LEVEL)?)
+        let mut encoder = std::io::BufWriter::new(zstd::Encoder::new(Vec::new(), ZSTD_LEVEL)?);
+        ciborium::into_writer(&self.to_wire(), &mut encoder)?;
+        let encoder = encoder.into_inner().map_err(|err| err.into_error())?;
+        Ok(encoder.finish()?)
     }
 
     /// Deserialize from zstd-compressed columnar CBOR.
     pub fn decode(data: &[u8]) -> Result<Self, Error> {
-        use std::io::Read as _;
-        let mut cbor = Vec::new();
-        // Read one byte past the bound: enough to detect an oversized
-        // stream without buffering its full payload.
-        zstd::Decoder::with_buffer(data)?
-            .take(MAX_MANIFEST_CBOR_BYTES + 1)
-            .read_to_end(&mut cbor)?;
-        if cbor.len() as u64 > MAX_MANIFEST_CBOR_BYTES {
-            return Err(Error::InvalidEncoding(format!(
-                "manifest decompresses past the {MAX_MANIFEST_CBOR_BYTES}-byte bound \
-                 (corrupt or malicious data)"
-            )));
-        }
-        Self::from_wire(ciborium::from_reader(cbor.as_slice())?)
+        Self::from_wire(decode_wire(data, MAX_MANIFEST_CBOR_BYTES)?)
     }
 
-    fn to_wire(&self) -> Result<WireManifest, Error> {
+    /// The packs an encoded manifest refers to, without building the
+    /// manifest: GC reads these from every stored version.
+    pub fn decode_packs(data: &[u8]) -> Result<BTreeSet<PackHash>, Error> {
+        #[derive(Deserialize)]
+        struct Packs {
+            #[serde(default)]
+            pack_hashes: Blob,
+        }
+        let packs: Packs = decode_wire(data, MAX_MANIFEST_CBOR_BYTES)?;
+        let (hashes, rest) = packs.pack_hashes.0.as_chunks::<{ PackHash::LEN }>();
+        if !rest.is_empty() {
+            return Err(Error::InvalidEncoding(format!(
+                "pack hash table length {} is not a multiple of {}",
+                packs.pack_hashes.0.len(),
+                PackHash::LEN
+            )));
+        }
+        Ok(hashes.iter().map(|bytes| Blake3Pack(*bytes)).collect())
+    }
+
+    fn to_wire(&self) -> WireManifest<WirePaths<'_>> {
         // Chunk table: every chunk hash the manifest mentions. File trees
         // may reference chunks the chunk index does not know (their
         // location lives in another manifest version), so this is a union.
-        let mut chunk_table: BTreeSet<ChunkHash> = self.chunks.keys().copied().collect();
+        let mut chunk_table: Vec<ChunkHash> = self.chunks.keys().copied().collect();
         for entry in self.paths.values() {
             visit_contents(&entry.tree, &mut |list: &ChunkList| {
                 chunk_table.extend(list.chunks.iter().copied());
             });
         }
-        let chunk_index: BTreeMap<ChunkHash, u64> = chunk_table
-            .iter()
-            .enumerate()
-            .map(|(index, hash)| (*hash, index as u64))
-            .collect();
+        chunk_table.sort_unstable();
+        chunk_table.dedup();
 
         // Same for the pack table.
         let mut pack_table: BTreeSet<PackHash> = self.packs.keys().copied().collect();
@@ -680,13 +751,22 @@ impl Manifest {
         let mut wire = WireManifest {
             chunk_hashes: Blob(chunk_table.iter().flat_map(|hash| hash.0).collect()),
             pack_hashes: Blob(pack_table.iter().flat_map(|hash| hash.0).collect()),
+            location_chunks: Vec::new(),
+            location_packs: Vec::new(),
+            location_offsets: Vec::new(),
+            location_compressed_sizes: Vec::new(),
+            location_uncompressed_sizes: Vec::new(),
+            location_repacks_survived: Vec::new(),
             pack_infos: self
                 .packs
                 .iter()
                 .map(|(hash, info)| (pack_index[hash], info.clone()))
                 .collect(),
+            paths: WirePaths {
+                paths: &self.paths,
+                chunk_table,
+            },
             roots: self.roots.clone(),
-            ..WireManifest::default()
         };
 
         let mut rows: Vec<(&ChunkHash, &ChunkLocation)> = self.chunks.iter().collect();
@@ -695,7 +775,7 @@ impl Manifest {
         for (hash, location) in rows {
             let pack = pack_index[&location.pack];
             let previous = previous_offset.insert(pack, location.offset).unwrap_or(0);
-            wire.location_chunks.push(chunk_index[hash]);
+            wire.location_chunks.push(wire.paths.chunk_index(hash));
             wire.location_packs.push(pack);
             wire.location_offsets.push(location.offset - previous);
             wire.location_compressed_sizes
@@ -705,25 +785,10 @@ impl Manifest {
             wire.location_repacks_survived
                 .push(location.repacks_survived);
         }
-
-        wire.paths = self
-            .paths
-            .iter()
-            .map(|(hash, entry)| {
-                let entry = entry.clone().map_contents(&mut |list: &ChunkList| {
-                    Ok::<_, Error>(WireChunkList {
-                        chunks: list.chunks.iter().map(|hash| chunk_index[hash]).collect(),
-                        rewrites: list.rewrites.clone(),
-                    })
-                })?;
-                Ok((*hash, entry))
-            })
-            .collect::<Result<_, Error>>()?;
-
-        Ok(wire)
+        wire
     }
 
-    fn from_wire(wire: WireManifest) -> Result<Self, Error> {
+    fn from_wire(mut wire: WireManifest) -> Result<Self, Error> {
         let invalid = |message: String| Error::InvalidEncoding(message);
 
         if !wire.chunk_hashes.0.len().is_multiple_of(ChunkHash::LEN) {
@@ -740,17 +805,20 @@ impl Manifest {
                 PackHash::LEN
             )));
         }
-        let chunk_table: Vec<ChunkHash> = wire
-            .chunk_hashes
+        let chunk_table: Vec<ChunkHash> = std::mem::take(&mut wire.chunk_hashes)
             .0
-            .chunks_exact(ChunkHash::LEN)
-            .map(|bytes| Blake3Chunk(bytes.try_into().expect("chunks_exact yields exact lengths")))
+            .as_chunks::<{ ChunkHash::LEN }>()
+            .0
+            .iter()
+            .map(|bytes| Blake3Chunk(*bytes))
             .collect();
         let pack_table: Vec<PackHash> = wire
             .pack_hashes
             .0
-            .chunks_exact(PackHash::LEN)
-            .map(|bytes| Blake3Pack(bytes.try_into().expect("chunks_exact yields exact lengths")))
+            .as_chunks::<{ PackHash::LEN }>()
+            .0
+            .iter()
+            .map(|bytes| Blake3Pack(*bytes))
             .collect();
         let chunk_at = |index: u64| {
             chunk_table
@@ -815,17 +883,17 @@ impl Manifest {
             .paths
             .into_iter()
             .map(|(hash, entry)| {
-                let entry = entry.map_contents(&mut |list: &WireChunkList| {
+                let entry = entry.map_contents(&mut |list: WireChunkList| {
                     Ok::<_, Error>(ChunkList {
                         chunks: list
                             .chunks
-                            .iter()
-                            .map(|&index| chunk_at(index))
+                            .into_iter()
+                            .map(chunk_at)
                             .collect::<Result<Vec<_>, Error>>()?,
-                        rewrites: list.rewrites.clone(),
+                        rewrites: list.rewrites,
                     })
                 })?;
-                Ok((hash, entry))
+                Ok((hash, Arc::new(entry)))
             })
             .collect::<Result<BTreeMap<_, _>, Error>>()?;
 
@@ -927,9 +995,12 @@ mod tests {
                 })),
                 last_reachable: 1000,
                 last_pushed: 2000,
-            },
+            }
+            .into(),
         );
-        manifest.paths.insert(path_hash(2), sample_path_entry(2));
+        manifest
+            .paths
+            .insert(path_hash(2), sample_path_entry(2).into());
         manifest.chunks.insert(
             chunk_a,
             ChunkLocation {
@@ -1115,18 +1186,35 @@ mod tests {
     }
 
     #[test]
-    fn manifest_zstd_bomb_is_an_error_not_an_allocation() {
-        // A small zstd stream of zeros decompressing far past any real
-        // manifest must be rejected at the size bound, before the full
-        // payload is buffered.
-        let bomb_payload = vec![0u8; 512 * 1024 * 1024];
-        let bomb = zstd::encode_all(bomb_payload.as_slice(), 3).unwrap();
-        assert!(bomb.len() < 1024 * 1024, "bomb must be small on the wire");
-        let result = Manifest::decode(&bomb);
+    fn manifest_past_the_size_bound_is_an_error() {
+        // A hash table that alone exceeds the bound, small once compressed.
+        let bound = 1024 * 1024;
+        let wire = BTreeMap::from([("chunk_hashes", Blob(vec![0; 2 * bound]))]);
+        let mut cbor = Vec::new();
+        ciborium::into_writer(&wire, &mut cbor).unwrap();
+        let bomb = zstd::encode_all(cbor.as_slice(), 3).unwrap();
+        assert!(bomb.len() < bound);
+
+        let result = decode_wire::<WireManifest>(&bomb, bound as u64);
         assert!(
             matches!(result, Err(Error::InvalidEncoding(_))),
-            "expected InvalidEncoding, got {result:?}"
+            "expected InvalidEncoding, got {:?}",
+            result.map(|_| ())
         );
+    }
+
+    #[test]
+    fn decode_packs_lists_the_packs_of_the_manifest() {
+        let manifest = sample_manifest();
+        let packs = Manifest::decode_packs(&manifest.encode().unwrap()).unwrap();
+        let expected: BTreeSet<PackHash> = manifest
+            .packs
+            .keys()
+            .copied()
+            .chain(manifest.chunks.values().map(|location| location.pack))
+            .collect();
+        assert!(!expected.is_empty());
+        assert_eq!(packs, expected);
     }
 
     #[test]
@@ -1221,14 +1309,19 @@ mod tests {
         entry_new.last_reachable = 50;
         entry_new.deriver = Some(new_drv.clone());
 
-        a.paths.insert(path_hash(1), entry_old);
-        b.paths.insert(path_hash(1), entry_new);
+        a.paths.insert(path_hash(1), entry_old.into());
+        b.paths.insert(path_hash(1), entry_new.into());
         // Disjoint paths survive in the union.
-        a.paths.insert(path_hash(2), sample_path_entry(2));
-        b.paths.insert(path_hash(3), sample_path_entry(3));
+        a.paths.insert(path_hash(2), sample_path_entry(2).into());
+        b.paths.insert(path_hash(3), sample_path_entry(3).into());
+        // Equal entries keep the allocation of the manifest merged into.
+        let shared = Arc::new(sample_path_entry(4));
+        a.paths.insert(path_hash(4), Arc::clone(&shared));
+        b.paths.insert(path_hash(4), sample_path_entry(4).into());
 
         let merged = a.merge(b);
-        assert_eq!(merged.paths.len(), 3);
+        assert_eq!(merged.paths.len(), 4);
+        assert!(Arc::ptr_eq(&merged.paths[&path_hash(4)], &shared));
         let winner = &merged.paths[&path_hash(1)];
         assert_eq!(winner.deriver, Some(new_drv));
         assert_eq!(winner.last_pushed, 200);
@@ -1251,9 +1344,9 @@ mod tests {
         assert_eq!(a.nar_hash, b.nar_hash);
 
         let mut manifest_a = Manifest::new();
-        manifest_a.paths.insert(path_hash(1), a);
+        manifest_a.paths.insert(path_hash(1), a.into());
         let mut manifest_b = Manifest::new();
-        manifest_b.paths.insert(path_hash(1), b);
+        manifest_b.paths.insert(path_hash(1), b.into());
 
         let ab = manifest_a.clone().merge(manifest_b.clone());
         let ba = manifest_b.merge(manifest_a);
@@ -1360,19 +1453,20 @@ mod tests {
         let mut manifest = Manifest::new();
         // Graph: root -> 1 -> 2 -> 3, and 2 -> 99 (upstream, not in manifest).
         // Path 4 exists but is unreachable.
-        manifest
-            .paths
-            .insert(path_hash(1), entry_with_refs(1, vec![store_path(2)], 100));
+        manifest.paths.insert(
+            path_hash(1),
+            entry_with_refs(1, vec![store_path(2)], 100).into(),
+        );
         manifest.paths.insert(
             path_hash(2),
-            entry_with_refs(2, vec![store_path(3), store_path(99)], 100),
+            entry_with_refs(2, vec![store_path(3), store_path(99)], 100).into(),
         );
         manifest
             .paths
-            .insert(path_hash(3), entry_with_refs(3, vec![], 100));
+            .insert(path_hash(3), entry_with_refs(3, vec![], 100).into());
         manifest
             .paths
-            .insert(path_hash(4), entry_with_refs(4, vec![], 100));
+            .insert(path_hash(4), entry_with_refs(4, vec![], 100).into());
         manifest.roots.insert(
             "main-x86_64-linux".into(),
             Root {
@@ -1397,11 +1491,12 @@ mod tests {
         // 1 <-> 2 reference cycle (self-references happen in practice).
         manifest.paths.insert(
             path_hash(1),
-            entry_with_refs(1, vec![store_path(2), store_path(1)], 100),
+            entry_with_refs(1, vec![store_path(2), store_path(1)], 100).into(),
         );
-        manifest
-            .paths
-            .insert(path_hash(2), entry_with_refs(2, vec![store_path(1)], 100));
+        manifest.paths.insert(
+            path_hash(2),
+            entry_with_refs(2, vec![store_path(1)], 100).into(),
+        );
         manifest.roots.insert(
             "main".into(),
             Root {
@@ -1418,10 +1513,10 @@ mod tests {
         let mut manifest = Manifest::new();
         manifest
             .paths
-            .insert(path_hash(1), entry_with_refs(1, vec![], 100));
+            .insert(path_hash(1), entry_with_refs(1, vec![], 100).into());
         manifest
             .paths
-            .insert(path_hash(2), entry_with_refs(2, vec![], 100));
+            .insert(path_hash(2), entry_with_refs(2, vec![], 100).into());
         manifest.roots.insert(
             "main".into(),
             Root {
@@ -1555,7 +1650,11 @@ mod tests {
 
         fn arb_manifest() -> impl Strategy<Value = Manifest> {
             (
-                proptest::collection::btree_map(arb_path_hash(), arb_path_entry(), 0..4),
+                proptest::collection::btree_map(
+                    arb_path_hash(),
+                    arb_path_entry().prop_map(Arc::new),
+                    0..4,
+                ),
                 proptest::collection::btree_map(arb_chunk_hash(), arb_chunk_location(), 0..4),
                 proptest::collection::btree_map(arb_pack_hash(), arb_pack_info(), 0..3),
                 proptest::collection::btree_map("[a-z]{1,4}", arb_root(), 0..3),

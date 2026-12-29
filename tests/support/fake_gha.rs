@@ -8,7 +8,7 @@
 //!   GetCacheEntryDownloadURL, with real reservation semantics
 //!   (`already_exists` blocks reserved-but-unfinalized keys too).
 //! * Azure blob: PUT BlockBlob / GET with Range, gated on signed URLs.
-//! * GitHub REST: list (prefix + pagination) / delete by key.
+//! * GitHub REST: list (prefix + pagination) / delete by key or ID.
 //!
 //! Test-only injection endpoints simulate the failure modes GitHub will
 //! throw at us in production:
@@ -40,7 +40,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -52,9 +52,12 @@ use hestia::gha::twirp::{
 
 const TWIRP_PATH: &str = "/twirp/github.actions.results.api.v1.CacheService";
 
+const MAIN: &str = "refs/heads/main";
+
 #[derive(Debug, Clone)]
 struct Entry {
     id: u64,
+    git_ref: String,
     key: String,
     version: String,
     finalized: bool,
@@ -78,6 +81,8 @@ pub struct BlobRequest {
 struct Inner {
     dir: PathBuf,
     entries: Vec<Entry>,
+    /// Scope of the token: writes go there, lookups also see main's.
+    git_ref: String,
     next_id: u64,
     next_sig: u64,
     valid_sigs: HashSet<String>,
@@ -90,6 +95,8 @@ struct Inner {
     /// When set, every CreateCacheEntry is refused with a write-denied
     /// response (models a read-only runtime token: check_run, fork PR).
     deny_writes: bool,
+    /// Number of upcoming download lookups that fail as unavailable.
+    lookup_failures: u64,
     /// Number of upcoming blob GETs whose connection gets dropped mid-body.
     blob_read_failures: u64,
     /// While > 0, download lookups pretend the newest matching entry does
@@ -130,12 +137,14 @@ impl Inner {
     fn find(&self, key: &str, version: &str) -> Option<&Entry> {
         self.entries
             .iter()
-            .find(|e| e.key == key && e.version == version)
+            .find(|e| e.git_ref == self.git_ref && e.key == key && e.version == version)
     }
 
-    fn remove_by_key(&mut self, key: &str) -> Vec<Entry> {
-        let (removed, kept): (Vec<Entry>, Vec<Entry>) =
-            self.entries.drain(..).partition(|e| e.key == key);
+    fn remove_by_key(&mut self, key: &str, git_ref: Option<&str>) -> Vec<Entry> {
+        let (removed, kept): (Vec<Entry>, Vec<Entry>) = self
+            .entries
+            .drain(..)
+            .partition(|e| e.key == key && git_ref.is_none_or(|git_ref| e.git_ref == git_ref));
         self.entries = kept;
         for entry in &removed {
             let _ = std::fs::remove_file(self.blob_path(entry.id));
@@ -192,8 +201,10 @@ async fn twirp_create(State(state): State<AppState>, body: Bytes) -> Response {
     inner.next_id += 1;
     let id = inner.next_id;
     let created_at = inner.tick();
+    let git_ref = inner.git_ref.clone();
     inner.entries.push(Entry {
         id,
+        git_ref,
         key: request.key,
         version: request.version,
         finalized: false,
@@ -211,11 +222,12 @@ async fn twirp_finalize(State(state): State<AppState>, body: Bytes) -> Response 
         return twirp_error(StatusCode::BAD_REQUEST, "malformed", "bad json");
     };
     let mut inner = state.inner.lock().unwrap();
-    let Some(position) = inner
-        .entries
-        .iter()
-        .position(|e| e.key == request.key && e.version == request.version && !e.finalized)
-    else {
+    let Some(position) = inner.entries.iter().position(|e| {
+        e.git_ref == inner.git_ref
+            && e.key == request.key
+            && e.version == request.version
+            && !e.finalized
+    }) else {
         return twirp_error(
             StatusCode::NOT_FOUND,
             "not_found",
@@ -246,6 +258,10 @@ async fn twirp_download_url(State(state): State<AppState>, body: Bytes) -> Respo
         return twirp_error(StatusCode::BAD_REQUEST, "malformed", "bad json");
     };
     let mut inner = state.inner.lock().unwrap();
+    if inner.lookup_failures > 0 {
+        inner.lookup_failures -= 1;
+        return twirp_error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "try again");
+    }
 
     // Fidelity note (verified against the production service): only
     // `restore_keys` are consulted, as ordered prefix matches with the
@@ -258,8 +274,10 @@ async fn twirp_download_url(State(state): State<AppState>, body: Bytes) -> Respo
             .entries
             .iter()
             .filter(|e| e.finalized && e.version == request.version && e.key.starts_with(prefix))
+            .filter(|e| e.git_ref == inner.git_ref || e.git_ref == MAIN)
             .collect();
-        matching.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+        // The own scope comes first, however old its entries are.
+        matching.sort_by_key(|e| (e.git_ref != inner.git_ref, std::cmp::Reverse(e.created_at)));
         // Eventual-consistency injection: the newest entry is not visible
         // yet, so the lookup returns the previous one (or misses).
         let stale = inner.stale_lookups_after == 0 && inner.stale_lookups_remaining > 0;
@@ -446,6 +464,8 @@ async fn blob_get(
 struct ListQuery {
     #[serde(default)]
     key: String,
+    #[serde(default, rename = "ref")]
+    git_ref: Option<String>,
     #[serde(default)]
     page: Option<u64>,
     #[serde(default)]
@@ -459,7 +479,7 @@ struct ListQuery {
 fn rest_entry_json(entry: &Entry) -> serde_json::Value {
     json!({
         "id": entry.id,
-        "ref": "refs/heads/main",
+        "ref": entry.git_ref,
         "key": entry.key,
         "version": entry.version,
         // The real REST API reports RFC 3339 UTC timestamps.
@@ -506,7 +526,7 @@ async fn rest_list(State(state): State<AppState>, Query(query): Query<ListQuery>
 
 async fn rest_delete(State(state): State<AppState>, Query(query): Query<ListQuery>) -> Response {
     let mut inner = state.inner.lock().unwrap();
-    let removed = inner.remove_by_key(&query.key);
+    let removed = inner.remove_by_key(&query.key, query.git_ref.as_deref());
     if removed.is_empty() {
         return (
             StatusCode::NOT_FOUND,
@@ -522,13 +542,26 @@ async fn rest_delete(State(state): State<AppState>, Query(query): Query<ListQuer
     .into_response()
 }
 
+async fn rest_delete_by_id(
+    State(state): State<AppState>,
+    Path((_, _, id)): Path<(String, String, u64)>,
+) -> StatusCode {
+    let mut inner = state.inner.lock().unwrap();
+    let Some(index) = inner.entries.iter().position(|entry| entry.id == id) else {
+        return StatusCode::NOT_FOUND;
+    };
+    let entry = inner.entries.remove(index);
+    let _ = std::fs::remove_file(inner.blob_path(entry.id));
+    StatusCode::NO_CONTENT
+}
+
 // ---------------------------------------------------------------------------
 // Test-only injection endpoints
 // ---------------------------------------------------------------------------
 
 async fn test_evict(State(state): State<AppState>, Query(query): Query<ListQuery>) -> Response {
     let mut inner = state.inner.lock().unwrap();
-    let removed = inner.remove_by_key(&query.key);
+    let removed = inner.remove_by_key(&query.key, query.git_ref.as_deref());
     Json(json!({ "evicted": removed.len() })).into_response()
 }
 
@@ -616,6 +649,7 @@ impl FakeGha {
         let inner = Arc::new(Mutex::new(Inner {
             dir: dir.path().to_path_buf(),
             entries: Vec::new(),
+            git_ref: MAIN.to_string(),
             next_id: 0,
             next_sig: 0,
             valid_sigs: HashSet::new(),
@@ -624,6 +658,7 @@ impl FakeGha {
             twirp_calls_until_401: None,
             creates_until_quota: None,
             deny_writes: false,
+            lookup_failures: 0,
             blob_read_failures: 0,
             stale_lookups_remaining: 0,
             stale_lookups_after: 0,
@@ -640,6 +675,10 @@ impl FakeGha {
             .route(
                 "/repos/{owner}/{repo}/actions/caches",
                 get(rest_list).delete(rest_delete),
+            )
+            .route(
+                "/repos/{owner}/{repo}/actions/caches/{id}",
+                delete(rest_delete_by_id),
             )
             .route("/test/evict", post(test_evict))
             .route("/test/expire-urls", post(test_expire_urls))
@@ -689,10 +728,20 @@ impl FakeGha {
         self.inner.lock().unwrap().clock = unix_seconds;
     }
 
+    /// Run what follows with a token of this ref.
+    pub fn set_ref(&self, git_ref: &str) {
+        self.inner.lock().unwrap().git_ref = git_ref.to_string();
+    }
+
     /// Refuse every reservation with a write-denied response, modelling a
     /// read-only runtime token (check_run, fork pull_request).
     pub fn deny_writes(&self) {
         self.inner.lock().unwrap().deny_writes = true;
+    }
+
+    /// Fail the next `lookups` download lookups as unavailable.
+    pub fn fail_lookups(&self, lookups: u64) {
+        self.inner.lock().unwrap().lookup_failures = lookups;
     }
 
     /// Twirp client pointed at this fake.

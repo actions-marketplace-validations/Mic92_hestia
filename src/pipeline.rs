@@ -8,12 +8,13 @@
 //!    cache filter is enabled; derivation closures bypass it unless
 //!    explicitly configured otherwise), paths already in the manifest
 //!    (those get their `last_pushed` clock bumped instead).
-//! 3. Chunk each new path (FastCDC over NAR events) and verify the chunked
-//!    representation reproduces the NAR hash recorded by Nix.
+//! 3. Chunk each new path (FastCDC over NAR events), compress the chunks
+//!    the cache does not have, and verify the chunked representation
+//!    reproduces the NAR hash recorded by Nix.
 //! 4. Pack new chunks, upload the pack (Twirp reserve → Azure PUT →
 //!    finalize; `already_exists` means an identical pack is already there).
 //! 5. Commit the manifest: new path entries, chunk locations, pack ref, and
-//!    the root for this branch+system = pushed ∪ accessed paths.
+//!    the root for this branch+workflow+system = pushed ∪ accessed paths.
 //!    SaveMutable handles write conflicts by re-merging.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::chunker::{self, PackBuilder, chunk_path, compress_chunks, nar_hash_from_chunks};
+use crate::chunker::{self, PackBuilder, ReadBudget, compress_path};
 use crate::gha::Error as GhaError;
 use crate::gha::blob;
 use crate::gha::savemutable::SaveMutable;
@@ -42,24 +43,51 @@ use futures_util::{StreamExt as _, TryStreamExt as _};
 /// orphaned packs age out through GC and eviction.
 pub const MANIFEST_PREFIX: &str = "m3";
 
+/// SaveMutable family of every ref but the default branch. GitHub looks in
+/// a run's own scope first, so their `m3#` entry would hide every later one
+/// of the default branch.
+pub const BRANCH_MANIFEST_PREFIX: &str = "m3b";
+
 /// Compressed bytes per pack before a new pack is started.
 pub const PACK_TARGET_SIZE: u64 = 64 * 1024 * 1024;
 
 /// How many packs upload concurrently during a drain.
 const UPLOAD_CONCURRENCY: usize = 4;
 
-/// Upper bound on paths chunked and NAR-verified concurrently; the actual
-/// width is capped at the CPU count.
+/// Upper bound on paths chunked and NAR-verified concurrently.
 const CHUNK_CONCURRENCY: usize = 32;
 
-/// Upper bound on the summed NAR size of paths chunked and verified
-/// concurrently. The path-count cap alone does not bound memory: a few
-/// multi-hundred-MiB paths in flight at once would stack their buffers.
-/// Large paths serialize against this budget instead; small paths are
-/// unaffected.
+/// harmonia's dumper keeps up to 25 files open per path.
+const OPEN_FILES_PER_PATH: u64 = 32;
+const OPEN_FILES_RESERVED: u64 = 96;
+
+fn chunk_concurrency(cpus: usize, open_files: u64) -> usize {
+    let by_files = open_files.saturating_sub(OPEN_FILES_RESERVED) / OPEN_FILES_PER_PATH;
+    cpus.min(CHUNK_CONCURRENCY)
+        .min(usize::try_from(by_files).unwrap_or(usize::MAX))
+        .max(1)
+}
+
+fn open_file_limit() -> u64 {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit only writes to the struct it is given.
+    match unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } {
+        0 => limit.rlim_cur,
+        _ => u64::MAX,
+    }
+}
+
+/// Upper bound on the summed NAR size of the paths between chunking and
+/// packing, whose compressed chunks wait in memory.
 const CHUNK_INFLIGHT_NAR_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// Semaphore permits for one path's chunk-and-verify stage: its NAR size,
+/// Segments of 16 MiB that may be in memory uncompressed.
+const CHUNK_INFLIGHT_SEGMENTS: usize = 8;
+
+/// Semaphore permits for one path from chunking to packing: its NAR size,
 /// clamped so a path larger than the whole budget still runs (alone).
 fn chunk_permits(nar_size: u64) -> u32 {
     nar_size.clamp(1, CHUNK_INFLIGHT_NAR_BYTES) as u32
@@ -134,9 +162,24 @@ pub fn current_system() -> String {
     format!("{arch}-{os}")
 }
 
-/// Manifest root key for a branch + system pair, e.g. `main-x86_64-linux`.
-pub fn root_key(branch: &str, system: &str) -> String {
-    format!("{branch}-{system}")
+/// Manifest root key for a branch, workflow and system, e.g.
+/// `main-ci.yml-x86_64-linux`, or `main-x86_64-linux` without a workflow.
+/// A run replaces its key's root, so two workflows on one branch keep one each.
+pub fn root_key(branch: &str, workflow: Option<&str>, system: &str) -> String {
+    match workflow {
+        Some(workflow) => format!("{branch}-{workflow}-{system}"),
+        None => format!("{branch}-{system}"),
+    }
+}
+
+/// The workflow's file name in `$GITHUB_WORKFLOW_REF`, e.g. `ci.yml` in
+/// `octo/repo/.github/workflows/ci.yml@refs/heads/main`. Unlike
+/// `$GITHUB_WORKFLOW` (the display name), it is unique within a repository.
+pub fn workflow_of_ref(workflow_ref: &str) -> Option<&str> {
+    let path = workflow_ref
+        .split_once('@')
+        .map_or(workflow_ref, |(path, _)| path);
+    path.rsplit('/').next().filter(|name| !name.is_empty())
 }
 
 /// Current unix time in seconds.
@@ -218,13 +261,16 @@ pub struct PipelineContext {
     /// Apply the upstream filter to derivation closure members instead of
     /// keeping those closures self-contained.
     pub filter_drv_closures: bool,
-    /// Manifest root key, e.g. `main-x86_64-linux`.
+    /// Manifest root key, e.g. `main-ci.yml-x86_64-linux`.
     pub root_key: String,
     /// Workflow run id (`$GITHUB_RUN_ID`); see [`Root::merge`].
     pub run_id: Option<String>,
-    /// SaveMutable family prefix (always [`MANIFEST_PREFIX`] in production;
-    /// tests use distinct prefixes to isolate scenarios).
+    /// SaveMutable family prefix (tests use distinct prefixes to isolate
+    /// scenarios).
     pub manifest_prefix: String,
+    /// Family that is read as well but never written: the default branch's
+    /// on every other ref.
+    pub base_manifest_prefix: Option<String>,
     /// Compressed bytes per pack ([`PACK_TARGET_SIZE`] in production; tests
     /// use small values to exercise pack splitting).
     pub pack_target_size: u64,
@@ -253,18 +299,39 @@ struct PreparedPath {
 /// A path that chunked and passed NAR verification.
 struct ReadyPath {
     info: PathInfo,
-    chunked: chunker::ChunkedPath,
-    nar_hash: crate::manifest::NarHash,
-    nar_size: u64,
+    compressed: chunker::ChunkedPath<chunker::CompressedChunk>,
     elapsed: std::time::Duration,
+    /// Covers the frames until they are in a pack.
+    permit: tokio::sync::OwnedSemaphorePermit,
 }
 
-/// Result of the concurrent chunk-and-verify stage for one path.
+/// Result of the concurrent chunk, compress and verify stage for one path.
 enum Verified {
     // Boxed: far larger than the failure variants.
     Ready(Box<ReadyPath>),
     ChunkFailed,
     VerifyFailed,
+}
+
+/// Load the newest manifest of the `own` family, merged with the newest of
+/// `base`. The index is that of `own` (0 when it has no entry yet).
+pub async fn load_manifests(
+    twirp: &TwirpClient,
+    http: &reqwest::Client,
+    own: &str,
+    base: Option<&str>,
+) -> Result<(u64, Manifest), Error> {
+    let load = async |prefix| {
+        let entry = SaveMutable::new(twirp, http, prefix).load().await?;
+        Ok::<_, Error>(entry.map_or_else(Default::default, |entry| {
+            (entry.index, decode_manifest_or_empty(&entry.data))
+        }))
+    };
+    let (index, mut manifest) = load(own).await?;
+    if let Some(base) = base {
+        manifest = manifest.merge(load(base).await?.1);
+    }
+    Ok((index, manifest))
 }
 
 impl PipelineContext {
@@ -281,10 +348,13 @@ impl PipelineContext {
     /// Like [`Self::load_manifest`], but also returns the SaveMutable index
     /// the manifest was loaded from (0 when none exists yet).
     pub async fn load_manifest_versioned(&self) -> Result<(u64, Manifest), Error> {
-        match self.save_mutable().load().await? {
-            Some(entry) => Ok((entry.index, decode_manifest_or_empty(&entry.data))),
-            None => Ok((0, Manifest::new())),
-        }
+        load_manifests(
+            &self.twirp,
+            &self.http,
+            &self.manifest_prefix,
+            self.base_manifest_prefix.as_deref(),
+        )
+        .await
     }
 
     /// Run the write pipeline.
@@ -323,7 +393,9 @@ impl PipelineContext {
         };
         // `current` is the basis for every dedup decision below; the commit
         // at the end must include all of it (see the merge closure).
-        let current = loaded.merge(known);
+        // Merging into `known` keeps its entries shared with the served
+        // manifest.
+        let current = known.merge(loaded);
         // Reservation floor: never reserve at or below a version we have
         // already seen, even when commit-time lookups regress below it
         // (non-monotonic eventually consistent reads).
@@ -360,7 +432,7 @@ impl PipelineContext {
 
         let mut root_paths: BTreeSet<PathHash> = accessed;
         // Existing entries whose last_pushed clock gets bumped (dedup-skips).
-        let mut bumped: BTreeMap<PathHash, PathEntry> = BTreeMap::new();
+        let mut bumped: BTreeMap<PathHash, Arc<PathEntry>> = BTreeMap::new();
         // Paths that need chunking + upload.
         let mut to_push: Vec<(String, PathInfo)> = Vec::new();
 
@@ -392,8 +464,8 @@ impl PipelineContext {
                 // Already stored: bump the push clock so push-TTL-based
                 // liveness keeps protecting it.
                 root_paths.insert(hash);
-                let mut entry = existing.clone();
-                entry.last_pushed = now;
+                let mut entry = Arc::clone(existing);
+                Arc::make_mut(&mut entry).last_pushed = now;
                 bumped.insert(hash, entry);
                 stats.skipped_existing += 1;
                 continue;
@@ -404,16 +476,10 @@ impl PipelineContext {
 
         stats.load_ms = load_started.elapsed().as_millis() as u64;
 
-        // Three stages joined below, each feeding the next over a bounded
-        // channel: prepare (chunk + verify concurrently, then dedup),
-        // pack (compress concurrently, then seal packs), upload. The
-        // CPU-heavy chunk/verify and compress steps run across cores; the
-        // dedup and packing glue is serial but cheap.
-        let concurrency = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(CHUNK_CONCURRENCY);
-        let (chunks_tx, chunks_rx) = tokio::sync::mpsc::channel::<Vec<chunker::Chunk>>(concurrency);
+        // Two stages joined below: prepare (chunk, compress and verify paths
+        // concurrently, then dedup and pack them) and upload.
+        let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let concurrency = chunk_concurrency(cpus, open_file_limit());
         let (pack_tx, pack_rx) = tokio::sync::mpsc::channel::<chunker::Pack>(2);
 
         let prepare = async {
@@ -421,26 +487,37 @@ impl PipelineContext {
             // Summed as a Duration, converted once: per-path as_millis()
             // truncation would underreport drains of many small paths.
             let mut chunk_time = std::time::Duration::ZERO;
+            let mut pack_time = std::time::Duration::ZERO;
+            let mut builder = PackBuilder::new();
             let mut failed_chunking = 0usize;
             let mut failed_verification = 0usize;
-            // Chunks already emitted for this batch (cross-path dedup).
-            let mut batch_chunks: BTreeSet<crate::manifest::ChunkHash> = BTreeSet::new();
+            // Chunks that need no compression. Only those of verified paths
+            // may enter: a path that skips a chunk of one that then fails
+            // would be committed without it.
+            let stored: Arc<Mutex<BTreeSet<crate::manifest::ChunkHash>>> =
+                Arc::new(Mutex::new(current.chunks.keys().copied().collect()));
 
-            // Per-path work is single-threaded, so running several at once
-            // is what fills the cores. Chunking or verification failures are
-            // skipped, not propagated: a pipeline error would re-buffer the
-            // whole batch, and a deterministic failure would then keep every
-            // later drain (including the shutdown drain) from caching
-            // anything.
+            // Walking and hashing a path is single-threaded, so running
+            // several at once is what fills the cores. Chunking or
+            // verification failures are skipped, not propagated: a pipeline
+            // error would re-buffer the whole batch, and a deterministic
+            // failure would then keep every later drain (including the
+            // shutdown drain) from caching anything.
             let inflight = Arc::new(tokio::sync::Semaphore::new(
                 CHUNK_INFLIGHT_NAR_BYTES as usize,
             ));
+            let budget = ReadBudget::new(CHUNK_INFLIGHT_SEGMENTS);
+            // Dropped with this future, which stops the paths in flight.
+            let (_running, stopped) = tokio::sync::watch::channel(());
             let mut verified = futures_util::stream::iter(to_push)
                 .map(|(path, info)| {
                     let inflight = inflight.clone();
-                    tokio::spawn(async move {
-                        let _permit = inflight
-                            .acquire_many(chunk_permits(info.nar_size))
+                    let budget = budget.clone();
+                    let stored = stored.clone();
+                    let mut stopped = stopped.clone();
+                    let work = async move {
+                        let permit = inflight
+                            .acquire_many_owned(chunk_permits(info.nar_size))
                             .await
                             .expect("in-flight NAR byte semaphore is never closed");
                         let started = std::time::Instant::now();
@@ -448,27 +525,21 @@ impl PipelineContext {
                         // (so chunks stay stable across dependency-hash
                         // changes) and the read-side restore.
                         let refs = RefTable::new(&info.references);
-                        let chunked = match chunk_path(&path, &refs).await {
-                            Ok(chunked) => chunked,
+                        let skip = |hash: &_| {
+                            let stored = stored.lock().expect("stored chunks lock poisoned");
+                            stored.contains(hash)
+                        };
+                        let compressed = match compress_path(&path, &refs, budget, skip).await {
+                            Ok(compressed) => compressed,
                             Err(err) => {
                                 eprintln!("hestia: NOT uploading {path}: chunking failed: {err}");
                                 return Verified::ChunkFailed;
                             }
                         };
-                        let chunk_map = chunked.chunk_map();
                         // Integrity gate: the chunked representation must
                         // reproduce the NAR hash Nix recorded. A mismatch
                         // means hestia would serve corrupt data; never upload.
-                        let (nar_hash, nar_size) =
-                            match nar_hash_from_chunks(&chunked.tree, &chunk_map, &refs).await {
-                                Ok(result) => result,
-                                Err(err) => {
-                                    eprintln!(
-                                        "hestia: NOT uploading {path}: NAR replay failed: {err}"
-                                    );
-                                    return Verified::ChunkFailed;
-                                }
-                            };
+                        let (nar_hash, nar_size) = (compressed.nar_hash, compressed.nar_size);
                         if nar_hash != info.nar_hash || nar_size != info.nar_size {
                             eprintln!(
                                 "hestia: NOT uploading {path}: chunked NAR hash {nar_hash} (size \
@@ -480,16 +551,26 @@ impl PipelineContext {
                         }
                         Verified::Ready(Box::new(ReadyPath {
                             info,
-                            chunked,
-                            nar_hash,
-                            nar_size,
+                            compressed,
                             elapsed: started.elapsed(),
+                            permit,
                         }))
+                    };
+                    // Hashing a large file does not yield. On a worker thread
+                    // that would hold up the substituter.
+                    let runtime = tokio::runtime::Handle::current();
+                    tokio::task::spawn_blocking(move || {
+                        runtime.block_on(async {
+                            tokio::select! {
+                                verified = work => verified,
+                                _ = stopped.changed() => Verified::ChunkFailed,
+                            }
+                        })
                     })
                 })
                 .buffer_unordered(concurrency);
 
-            while let Some(joined) = verified.next().await {
+            'paths: while let Some(joined) = verified.next().await {
                 let ready = match joined.expect("chunk task panicked") {
                     Verified::Ready(ready) => ready,
                     Verified::ChunkFailed => {
@@ -503,20 +584,11 @@ impl PipelineContext {
                 };
                 let ReadyPath {
                     info,
-                    chunked,
-                    nar_hash,
-                    nar_size,
+                    compressed,
                     elapsed,
+                    permit,
                 } = *ready;
                 chunk_time += elapsed;
-
-                let new_chunks: Vec<chunker::Chunk> = chunked
-                    .chunks
-                    .into_iter()
-                    .filter(|chunk| {
-                        !current.chunks.contains_key(&chunk.hash) && batch_chunks.insert(chunk.hash)
-                    })
-                    .collect();
 
                 prepared.push(PreparedPath {
                     hash: info.path_hash(),
@@ -527,43 +599,25 @@ impl PipelineContext {
                         // metadata from the builder's.
                         references: info.references,
                         store_path: info.store_path,
-                        nar_hash,
-                        nar_size,
+                        nar_hash: compressed.nar_hash,
+                        nar_size: compressed.nar_size,
                         ca: info.ca,
                         deriver: info.deriver,
-                        tree: chunked.tree,
+                        tree: compressed.tree,
                         last_reachable: 0,
                         last_pushed: now,
                     },
                 });
 
-                if !new_chunks.is_empty() && chunks_tx.send(new_chunks).await.is_err() {
-                    // Packer gone: it failed, and try_join below reports its
-                    // error; stop producing.
-                    break;
-                }
-            }
-            drop(chunks_tx);
-            Ok::<_, Error>((prepared, chunk_time, failed_chunking, failed_verification))
-        };
-
-        let pack = async {
-            let mut pack_time = std::time::Duration::ZERO;
-            let mut builder = PackBuilder::new();
-            // Compress paths' new-chunk sets concurrently; frames arrive out
-            // of order, which is fine -- packs are content-addressed.
-            let chunk_stream = futures_util::stream::unfold(chunks_rx, |mut rx| async move {
-                rx.recv().await.map(|chunks| (chunks, rx))
-            });
-            let compressed = chunk_stream
-                .map(|new_chunks| tokio::task::spawn_blocking(move || compress_chunks(new_chunks)))
-                .buffer_unordered(concurrency);
-            tokio::pin!(compressed);
-
-            'pack: while let Some(joined) = compressed.next().await {
-                let frames = joined.expect("compression task panicked")?;
                 let mut pack_started = std::time::Instant::now();
-                for frame in frames {
+                for frame in compressed.chunks {
+                    if !stored
+                        .lock()
+                        .expect("stored chunks lock poisoned")
+                        .insert(frame.hash)
+                    {
+                        continue;
+                    }
                     builder.add_compressed(frame.hash, &frame.frame, frame.uncompressed_size);
                     if builder.compressed_size() >= self.pack_target_size {
                         let sealed = std::mem::take(&mut builder).finish();
@@ -572,19 +626,26 @@ impl PipelineContext {
                         // not be booked as packing time.
                         pack_time += pack_started.elapsed();
                         if pack_tx.send(sealed).await.is_err() {
-                            break 'pack;
+                            // Uploader failed; try_join reports its error.
+                            break 'paths;
                         }
                         pack_started = std::time::Instant::now();
                     }
                 }
                 pack_time += pack_started.elapsed();
+                drop(permit);
             }
             if !builder.is_empty() {
                 let _ = pack_tx.send(builder.finish()).await;
             }
-            // pack_tx drops here, ending the uploader's stream.
             drop(pack_tx);
-            Ok::<_, Error>(pack_time)
+            Ok::<_, Error>((
+                prepared,
+                chunk_time,
+                pack_time,
+                failed_chunking,
+                failed_verification,
+            ))
         };
 
         let upload_started = std::time::Instant::now();
@@ -608,8 +669,8 @@ impl PipelineContext {
                 .await
         };
 
-        let ((prepared, chunk_time, failed_chunking, failed_verification), pack_time, uploads) =
-            tokio::try_join!(prepare, pack, consumer)?;
+        let ((prepared, chunk_time, pack_time, failed_chunking, failed_verification), uploads) =
+            tokio::try_join!(prepare, consumer)?;
         stats.failed_chunking += failed_chunking;
         stats.failed_verification += failed_verification;
         stats.chunk_ms = chunk_time.as_millis() as u64;
@@ -649,7 +710,7 @@ impl PipelineContext {
 
         for path in prepared {
             stats.pushed += 1;
-            delta.paths.insert(path.hash, path.entry);
+            delta.paths.insert(path.hash, Arc::new(path.entry));
         }
         delta.paths.extend(bumped);
 
@@ -714,7 +775,7 @@ impl PipelineContext {
                 // referencing chunks whose locations are missing (dangling,
                 // unservable, and never healed because later drains see the
                 // path as already stored).
-                let merged = base.merge(current.clone()).merge(delta.clone());
+                let merged = current.clone().merge(base).merge(delta.clone());
                 let encoded = merged
                     .encode()
                     .map_err(|err| GhaError::InvalidResponse(err.to_string()))?;
@@ -761,11 +822,28 @@ mod tests {
 
     #[test]
     fn root_key_layout() {
-        assert_eq!(root_key("main", "x86_64-linux"), "main-x86_64-linux");
         assert_eq!(
-            root_key("feature/foo", "aarch64-darwin"),
-            "feature/foo-aarch64-darwin"
+            root_key("main", Some("ci.yml"), "x86_64-linux"),
+            "main-ci.yml-x86_64-linux"
         );
+        assert_eq!(
+            root_key("feature/foo", Some("ci.yml"), "aarch64-darwin"),
+            "feature/foo-ci.yml-aarch64-darwin"
+        );
+        assert_eq!(root_key("main", None, "x86_64-linux"), "main-x86_64-linux");
+    }
+
+    #[test]
+    fn workflow_of_ref_takes_the_file_name() {
+        assert_eq!(
+            workflow_of_ref("octo/repo/.github/workflows/ci.yml@refs/heads/main"),
+            Some("ci.yml")
+        );
+        assert_eq!(
+            workflow_of_ref("octo/repo/.github/workflows/ci.yml@refs/pull/12/merge"),
+            Some("ci.yml")
+        );
+        assert_eq!(workflow_of_ref(""), None);
     }
 
     #[test]

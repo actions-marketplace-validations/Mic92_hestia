@@ -50,6 +50,10 @@ function readOnly() {
   return getInput('read-only') === 'true';
 }
 
+function noHook() {
+  return getInput('no-hook') === 'true';
+}
+
 /**
  * Save a value for this invocation's post step (the runner exposes it there
  * as STATE_<name>). Unlike exported environment variables, state is not
@@ -252,12 +256,17 @@ async function installBinary(installDir) {
 /** Write the post-build-hook shim (Nix needs a program, not a subcommand). */
 function writeHookShim(installDir, hestiaBin, socket) {
   const shim = path.join(installDir, 'post-build-hook');
+  const skipFods = getInput('skip-fods') === 'true';
+  // An unknown flag would fail the hook, and with it every build.
+  if (skipFods && !spawnSync(hestiaBin, ['hook', '--help']).stdout?.includes('--skip-fods')) {
+    fail('skip-fods needs a hestia binary that supports `hestia hook --skip-fods`');
+  }
   fs.writeFileSync(
     shim,
     '#!/bin/sh\n' +
       '# Forwards $OUT_PATHS of every local build to the hestia daemon.\n' +
       '# Always exits 0: a failing post-build-hook would fail the build itself.\n' +
-      `exec "${hestiaBin}" hook --socket "${socket}"\n`
+      `exec "${hestiaBin}" hook --socket "${socket}"${skipFods ? ' --skip-fods' : ''}\n`
   );
   fs.chmodSync(shim, 0o755);
   return shim;
@@ -350,17 +359,54 @@ function warnIfHookCannotFire() {
 }
 
 /**
+ * Key names of the Nix `secret-key-files` (`<key-name>:<base64-secret>`)
+ * this user can read. Root-only key files, the usual multi-user setup, are
+ * skipped and need `local-key-names` instead.
+ */
+function discoverLocalKeyNames() {
+  const cfg = spawnSync('nix', ['config', 'show', 'secret-key-files'], {
+    encoding: 'utf8',
+    timeout: 5000,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  if (cfg.status !== 0) {
+    return [];
+  }
+  const names = new Set();
+  for (const file of cfg.stdout.split(/\s+/).filter(Boolean)) {
+    try {
+      const name = fs.readFileSync(file, 'utf8').split(':')[0].trim();
+      if (name) {
+        names.add(name);
+      }
+    } catch {
+      // missing or unreadable
+    }
+  }
+  return [...names];
+}
+
+/**
  * Extra `hestia serve` flags from optional inputs. Only emitted when set,
  * so older release binaries (which lack these flags) keep working with the
  * default inputs.
  */
 function serveFlags() {
   const flags = [];
-  if (getInput('upstream-cache-filter') === 'true') {
+  const filterEnabled = getInput('upstream-cache-filter') === 'true';
+  if (filterEnabled) {
     flags.push('--upstream-cache-filter');
   }
-  for (const name of getInput('upstream-cache-key-names').split(/\s+/).filter(Boolean)) {
+  const upstreamKeys = getInput('upstream-cache-key-names').split(/\s+/).filter(Boolean);
+  for (const name of upstreamKeys) {
     flags.push('--upstream-cache-key-name', name);
+  }
+  let localKeys = getInput('local-key-names').split(/\s+/).filter(Boolean);
+  if (localKeys.length === 0 && filterEnabled && upstreamKeys.length === 0) {
+    localKeys = discoverLocalKeyNames();
+  }
+  for (const name of localKeys) {
+    flags.push('--local-key-name', name);
   }
   if (getInput('filter-drv-closures') === 'true') {
     flags.push('--filter-drv-closures');
@@ -467,7 +513,7 @@ async function main() {
   // Read-only: no post-build-hook, so nothing is registered (and chunked)
   // in the first place; --read-only additionally makes the daemon refuse
   // writes from other clients (hestia matrix, manual hooks, final drain).
-  const hookShim = readOnly() ? null : writeHookShim(installDir, hestiaBin, socket);
+  const hookShim = readOnly() || noHook() ? null : writeHookShim(installDir, hestiaBin, socket);
   configureNix(installDir, listen, hookShim);
   const daemonPid = startDaemon(hestiaBin, listen, socket, logFile);
   await waitForReadiness(listen, logFile, daemonPid);
@@ -490,6 +536,10 @@ async function main() {
   saveState('daemonPid', String(daemonPid));
 }
 
-main().catch((error) => {
-  fail(error.stack || String(error));
-});
+if (require.main === module) {
+  main().catch((error) => {
+    fail(error.stack || String(error));
+  });
+}
+
+module.exports = { getInput, installBinary, fail };

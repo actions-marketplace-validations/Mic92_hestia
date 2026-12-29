@@ -1,6 +1,6 @@
 [package]
 name = "hestia"
-version = "3.0.1"
+version = "3.2.0"
 edition = "2024"
 license = "MIT"
 description = "Nix binary cache backed by the GitHub Actions cache (v2 API)"
@@ -36,7 +36,7 @@ libc = "0.2"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
-zstd = "0.13"
+zstd = "0.14"
 
 # HTTP client (Twirp, GitHub REST, Azure blob) and substituter server
 reqwest = { version = "0.13", default-features = false, features = [
@@ -67,15 +67,14 @@ serde_json = "1"
 #                                    database reads (harmonia-store-db),
 #                                    which works without a running daemon
 #   harmonia-utils-base-encoding -> nothing needs raw base32 yet
-harmonia-store-nar-info = { git = "https://github.com/nix-community/harmonia", rev = "bba51756f92a488d440e4c426747fb681abce4a7" }
-harmonia-store-path = { git = "https://github.com/nix-community/harmonia", rev = "bba51756f92a488d440e4c426747fb681abce4a7" }
-harmonia-store-path-info = { git = "https://github.com/nix-community/harmonia", rev = "bba51756f92a488d440e4c426747fb681abce4a7" }
-harmonia-utils-io = { git = "https://github.com/nix-community/harmonia", rev = "bba51756f92a488d440e4c426747fb681abce4a7" }
-harmonia-utils-signature = { git = "https://github.com/nix-community/harmonia", rev = "bba51756f92a488d440e4c426747fb681abce4a7" }
+harmonia-store-nar-info = { git = "https://github.com/nix-community/harmonia", rev = "4d0dcdf60912145cd294d9fab30f662ca016a1db" }
+harmonia-store-path = { git = "https://github.com/nix-community/harmonia", rev = "4d0dcdf60912145cd294d9fab30f662ca016a1db" }
+harmonia-store-path-info = { git = "https://github.com/nix-community/harmonia", rev = "4d0dcdf60912145cd294d9fab30f662ca016a1db" }
+harmonia-utils-io = { git = "https://github.com/nix-community/harmonia", rev = "4d0dcdf60912145cd294d9fab30f662ca016a1db" }
 
 [dev-dependencies]
 # Integration tests spawn the hestia binary and nix tooling
-tokio = { version = "1", features = ["process"] }
+tokio = { version = "1", features = ["process", "test-util"] }
 # Property-based tests for manifest merge laws
 proptest = "1"
 # Blob storage directory for the fake GHA backend
